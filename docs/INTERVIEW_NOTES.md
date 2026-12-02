@@ -132,6 +132,56 @@ The **model is transaction-level**: no clock, it advances one step (one word or 
 
 **Writing the second implementation finds spec bugs.** Writing the model made me ask "which MODE does START use?", and the answer exposed a real RTL bug before the RTL ever ran (DESIGN.md D17).
 
+## 10. Driver, monitor, scoreboard
+
+In [sakshi/](../sakshi/):
+- **Driver** turns intent into pin activity. [apb_driver.py](../sakshi/drivers/apb_driver.py) turns "write 0x5 to CTRL" into an APB setup and access phase. [mem_responder.py](../sakshi/drivers/mem_responder.py) is the driver on the memory side: it answers requests with seeded back-pressure, latency and error injection.
+- **Monitor** only watches. [mem_monitor.py](../sakshi/monitors/mem_monitor.py) samples the memory port at each rising edge, checks the protocol (request stable until grant, one outstanding, aligned) and counts stalls. A monitor never drives anything, so it can't hide a bug by "helping".
+- **Scoreboard** decides right or wrong. [scoreboard.py](../sakshi/scoreboard.py) replays each operation on Pratibimba and compares the whole memory window, STATUS, BYTES_DONE, CTRL and IRQ.
+
+Keeping them separate means each can be reused and trusted on its own. The monitor would catch a broken responder, and the scoreboard doesn't care how stimulus was produced.
+
+## 11. Constrained random vs directed
+
+- **Directed** tests ([tests/dma/](../tests/dma/)) each check one specific, named behaviour: "abort mid-transfer reports progress". They are readable and good for corner cases you thought of.
+- **Constrained random** ([stimulus.py](../sakshi/stimulus.py)) generates legal-but-random operations: random lengths per bucket, overlap, chain length, IRQ_EN, abort timing, bus errors, illegal programming, back-pressure. It finds combinations nobody thought to write, like an abort landing on the last word of a non-last descriptor whose IRQ flag is set.
+- **Constraints** keep the randomness useful: addresses aligned and in range, descriptors kept apart from data, lengths drawn bucket-first so a 4-byte transfer isn't a 1-in-500 event.
+- **Seeds** make random reproducible: every run prints its seed, and `--seed N` replays it exactly (checked: same cycle count).
+
+Both are needed: directed tests prove the cases you know about, random finds the ones you don't, and coverage tells you whether random actually got there.
+
+## 12. Coverage closure
+
+Code coverage says which lines ran. **Functional coverage** says which *situations* happened: lengths in each bucket, each error code, IRQ_EN × outcome, abort early/middle/late, back-pressure none/light/heavy. The bins come from the spec and the plan ([COVERAGE_PLAN.md](COVERAGE_PLAN.md)), written before the testbench.
+
+**Closure** means every bin is hit (here: 25/25, each at least once, in the 200-seed regression). When a bin stays empty, you either fix the constraints so the generator can reach it, write a directed test, or argue it's unreachable and document why.
+
+Coverage here is sampled from *results* (what BYTES_DONE and the monitor say happened), not from what the generator *intended*, so it can't be closed by wishful stimulus.
+
+## 13. Why mutation testing proves a testbench isn't vacuous
+
+A testbench that passes might be checking nothing. Mutation testing plants a known bug and requires the testbench to fail. If it still passes, the testbench has a blind spot.
+
+In this project:
+- 7 RTL mutants ([vahini/mutants.md](../vahini/mutants.md)): all caught by Sakshi. `DONE_NO_W1C` first **survived** 200 seeds, because START clears DONE on its own and nothing ever W1C-cleared it. The fix was adding random W1C checks to the testbench, not deleting the mutant.
+- 12 Mula mutants: all caught. Two first survived and exposed real test gaps: the register-restore gap (fixed by poisoning registers) and the `mtimecmp` glitch (fixed by a test that builds the bad case).
+
+This is the same idea as Alaka's fault-injection checks: prove the checker can fail.
+
+## 14. How this maps to NVIDIA's "test re-use across RTL, models, emulation and silicon"
+
+| SoC test infrastructure | Nikasha |
+|---|---|
+| tests written once against a HAL | `tests/dma/*.c` against [setu.h](../setu/include/setu.h) |
+| platforms: C model, RTL sim, emulation, FPGA, silicon | `model` (Pratibimba), `rtl` (Verilator), `qemu` (bare-metal RISC-V); emulation/FPGA/silicon not available |
+| platform capabilities; skip with a reason, not silently | `CAP_*` bits; QEMU reports 25 DMA tests as `SKIP missing CAP_DMA` |
+| register / memory / DMA access tools | `setu_read32/write32`, backdoor `setu_mem_*`, error injection |
+| bare-metal tests, boot, interrupts | Mula: start.S, linker script, traps, CLINT, PLIC, Sv32 |
+| golden model shared by tests and testbench | Pratibimba: static lib for `model`, shared lib for the cocotb scoreboard |
+| results that machines can check | `PARIKSHA RESULT` lines, JUnit XML, every signal must agree |
+
+The honest gaps: no emulator, FPGA or silicon; no caches; one small IP block, not an SoC.
+
 ---
 
 ## Quizzes
@@ -185,4 +235,21 @@ The **model is transaction-level**: no clock, it advances one step (one word or 
 3. So an engine that samples read data without waiting for `rvalid` gets obviously wrong data and fails, instead of passing by luck because the right value happened to be there.
 4. Where the abort lands depends on timing, which differs between model and RTL and between seeds. The test checks consistency: ERR with code 5, BYTES_DONE < LEN and a multiple of 4, memory copied for exactly BYTES_DONE bytes and untouched after.
 5. The linker only pulls archive members that resolve a referenced symbol. Nothing references a test by name (they register through the `pariksha_tests` section), so archive members would be dropped silently, and the run would report fewer tests.
+</details>
+
+### Phase 3
+
+1. The RTL reports ERR code 5 with BYTES_DONE = 1024. How does the scoreboard make the model produce a comparable result, and why can't it simply run the model with an abort "at the same time"?
+2. Why does the monitor sample at the rising edge, and why must it never drive a signal?
+3. `DONE_NO_W1C` survived 200 seeds at first. Why, and why was deleting it from the mutant list the wrong fix?
+4. Coverage bin `backpressure: heavy` is computed from measured stall cycles, not from the configured level. What could go wrong with the configured level?
+5. A 200-seed regression passes. How do you reproduce exactly what seed 137 did, and how do you know the reproduction is exact?
+
+<details><summary>Answers</summary>
+
+1. The model has no clock, so "the same time" doesn't exist for it. The scoreboard steps the model until its BYTES_DONE equals 1024, then writes ABORT and runs it to idle. Then it compares everything. If the RTL's 1024 didn't match what it actually wrote to memory, the memory comparison fails. That is how `ABORT_NO_BYTES` is caught.
+2. The rising edge is where the DUT samples, so the monitor sees exactly what the DUT saw. A monitor that drove signals could mask the bug it's meant to detect, and it could no longer be trusted as an independent observer.
+3. START clears DONE by itself (spec C3), so the random regression never had to W1C-clear DONE, and the bug was invisible to it. The mutant revealed a gap in the testbench; deleting it would hide the gap. The fix was random W1C checks.
+4. A "heavy" setting can, by chance, grant immediately for a short operation. Counting configured levels would claim heavy back-pressure was tested when it never stalled.
+5. `make sakshi SEED=137` (or `run_sakshi.py --seed 137`). Each seed derives all its randomness (stimulus and responder timing) from the seed alone and starts from a reset DUT and model. The run prints the seed's cycle count, which must match the regression's line for that seed (checked for seed 7: 42400 both times).
 </details>
