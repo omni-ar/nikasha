@@ -150,3 +150,41 @@ The first version of `LANE_LOST_UNDER_BACKPRESSURE` derived `mem_be` from a stal
 ## D24. Regression size and run time
 
 The full regression is 200 seeds × 20 operations. On the dev machine (16 cores) it takes about 4–5 minutes with 12–16 shards. Cocotb on Icarus runs about 3,000 cycles per second per process here, because every cycle wakes Python several times (clock, responder, monitor). CI runs 24 seeds (`make regress-ci`) plus the mutant check, to stay well under 10 minutes on a 4-core runner. The full regression is run locally and recorded in RESULTS.md with its commit.
+
+## D25. Ibex integration: our own small SoC, Ibex unmodified
+
+**Decision:** lowRISC Ibex is a git submodule (`third_party/ibex`, pinned to `a99f3d29`, shallow), used **unmodified**. Nothing is copied out of it. Instead of patching Ibex's Simple System, Nikasha has its own top, [nikasha_ibex_system.sv](../harness/ibex/rtl/nikasha_ibex_system.sv), which instantiates `ibex_top` next to a 1 MiB RAM, a small bus, an APB bridge to Vahini, a console, a finisher and a DMA-reset register.
+
+**Why:** the Simple System would have to be edited to add a second bus host (the DMA engine) and an APB device, and editing a submodule breaks the "never copy-paste, respect the licence" rule. Owning the top also keeps the platform's contract identical to QEMU's: same finisher encoding, same console role.
+
+**FuseSoC is used only to resolve the file list.** `scripts/ibex-filelist.sh` runs `fusesoc ... --setup lowrisc:ibex:ibex_top` over the submodule and turns the generated Verilator command file into a `-f` list: 155 SystemVerilog files plus 17 lint waivers. Our Makefile does the actual Verilator build. FuseSoC 2.4.3 is the version Ibex pins.
+
+**No new system packages.** Ibex's own Simple System harness needs `libelf` (ELF loading) and `zlib` (FST waves). Ours loads a `$readmemh` image made by `objcopy` + `scripts/elf2hex.py`, so neither is needed.
+
+## D26. Bug found while bringing up Ibex: reset never applied in Verilator
+
+**Symptom:** the first CSR instruction (`csrr t0, mhartid` in `start.S`) trapped as illegal. A minimal hand-written program showed that **every** CSR access was illegal.
+
+**Diagnosis:** a temporary debug print of Ibex internals showed `priv_lvl_q = 00` (U-mode) even *while reset was asserted*. Ibex uses asynchronous resets (`always_ff @(posedge clk_i or negedge rst_ni)`) and a gated core clock. The Verilator `main` held `rst_ni` at 0 from time zero. Verilator is 2-state, so there was no X→0 transition: no falling edge, the async reset never fired, and every flop kept its initial 0. A 4-state simulator would have seen an edge at time zero and hidden the bug.
+
+**Fix:** drive `rst_ni` high for one cycle, then low, then high (commit `a98e919`). This was a bug in **our harness**, not in Ibex. It was found during bring-up, not by a test, so it's recorded here and not in BUGS_FOUND.md.
+
+## D27. Mula on two boards
+
+- `mula/include/mula/board.h` chooses the console and finisher. `board_virt.c` uses the NS16550A UART; `board_ibex.c` uses the SIM console register. Startup, traps and exit are shared.
+- **Vectored `mtvec` on Ibex** (`-DMULA_MTVEC_VECTORED`): Ibex implements only vectored mode, so `mula/vectors_ibex.S` holds 32 jumps to the same entry. The table must be 256-byte aligned and `_start` must sit at boot address + `0x80`. Both are `ASSERT`ed in `harness/ibex/link_ibex.ld`.
+- **No `.align` in the vector table.** On RISC-V, an `.align` in code reserves worst-case nop padding for linker relaxation to trim *later*, and that pushed the table past the reset vector before trimming. The linker script provides the alignment instead.
+- **No PMP setup on Ibex** (`-DMULA_NO_PMP`): this Ibex is built without PMP, so writing `pmpcfg0` would be an illegal instruction.
+
+## D28. Ibex as a Setu platform
+
+- **ISA:** firmware is built `-march=rv32imc_zicsr`. Ibex has no A extension, so `trap_misaligned_amo` skips at runtime (`no A extension in this build`). Everything else in `test_trap.c` runs.
+- **Capabilities:** `CAP_DMA | CAP_TRAPS`. With no UART, CLINT, PLIC or S-mode on this system, those tests report SKIP with the missing capability, as the brief required for the MMU tests.
+- **Register access** is a real CPU load/store → bus → APB bridge (setup + access phase) → Vahini. The "backdoor" memory access is just the CPU's own loads and stores.
+- **IRQ** is sampled from `mip` bit 16 (fast interrupt 0): `mip` shows the line's level even with the interrupt disabled.
+- **Bus errors:** the first address past RAM (`0x0020_0000`) is unmapped, and the bus answers both CPU and DMA accesses there with an error. That's how the three bus-error DMA tests run on Ibex.
+- **DMA reset:** `setu_dma_reset()` writes the SIM block's reset register, which holds Vahini's `presetn` low for 4 cycles.
+
+## D29. What Phase 4 does not cover
+
+The Sakshi cocotb testbench is not run on the Ibex system (it drives Vahini directly). The bus in `nikasha_ibex_system.sv` is deliberately minimal (one outstanding request per host, fixed one-cycle RAM latency, round-robin RAM arbitration), so Vahini's back-pressure handling is exercised on `rtl` and in Sakshi, not on `ibex`.
