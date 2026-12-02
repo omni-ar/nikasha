@@ -149,7 +149,7 @@ The first version of `LANE_LOST_UNDER_BACKPRESSURE` derived `mem_be` from a stal
 
 ## D24. Regression size and run time
 
-The full regression is 200 seeds × 20 operations. On the dev machine (16 cores) it takes about 4–5 minutes with 12–16 shards. Cocotb on Icarus runs about 3,000 cycles per second per process here, because every cycle wakes Python several times (clock, responder, monitor). CI runs 24 seeds (`make regress-ci`) plus the mutant check, to stay well under 10 minutes on a 4-core runner. The full regression is run locally and recorded in RESULTS.md with its commit.
+The full regression is 200 seeds × 20 operations. On the dev machine (16 cores) it took 260 s with 12 shards when the machine was otherwise idle; under heavy concurrent load (an Ibex build), the same regression took 1189 s with 16 shards (RESULTS.md, Phase 3). That works out to roughly 3,000 cycles per second per process (9.52 M cycles / (260 s × 12)), because every cycle wakes Python several times (clock, responder, monitor). CI runs 24 seeds (`make regress-ci`) plus the mutant check, to stay well under 10 minutes on a 4-core runner. The full regression is run locally and recorded in RESULTS.md with its commit.
 
 ## D25. Ibex integration: our own small SoC, Ibex unmodified
 
