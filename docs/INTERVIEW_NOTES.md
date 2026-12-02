@@ -182,6 +182,38 @@ This is the same idea as Alaka's fault-injection checks: prove the checker can f
 
 The honest gaps: no emulator, FPGA or silicon; no caches; one small IP block, not an SoC.
 
+## 15. Running the same tests as firmware on an RTL CPU (Ibex)
+
+The `ibex` platform is the step from "the model and RTL agree" to "software on a real CPU drives the hardware". The same `tests/dma/*.c` compile to RV32IMC firmware. It runs on the lowRISC Ibex core (RTL, in Verilator), which talks to Vahini through a bus and an APB bridge ([nikasha_ibex_system.sv](../harness/ibex/rtl/nikasha_ibex_system.sv)).
+
+What had to change, and what didn't:
+- **Tests and Pariksha: nothing.** That's the point of Setu.
+- **Setu:** a new backend ([setu_ibex.c](../setu/ibex/setu_ibex.c)). Register access becomes CPU loads/stores, IRQ sensing reads `mip`, bus errors come from an unmapped address.
+- **Mula:** a board layer for the console and finisher, vectored `mtvec` (Ibex has no direct mode), and no PMP setup.
+- **Capabilities:** Ibex has no S-mode, so the 6 MMU tests report `SKIP missing CAP_MMU`. They're not silently dropped.
+
+**The bring-up bug worth telling** (DESIGN.md D26): every CSR access trapped as illegal. A debug print of Ibex internals showed the privilege level was U-mode *even during reset*. Ibex uses async resets plus a gated clock, and the harness held reset low from time zero. Verilator is 2-state, so there was no X→0 edge, the reset never fired, and every flop stayed 0, which here meant U-mode. The fix is to give reset a real falling edge. A 4-state simulator would have hidden this. The general lesson: **2-state simulators don't model "unknown at power-up", so reset sequences must create real edges.**
+
+---
+
+## Reading order (to explain the project end to end)
+
+1. [README.md](../README.md): the idea, the platforms, the numbers
+2. [docs/VAHINI_SPEC.md](VAHINI_SPEC.md): what the DMA engine must do, including the clarifications
+3. [setu/include/setu.h](../setu/include/setu.h): the HAL contract and the capability bits
+4. [pariksha/pariksha.h](../pariksha/pariksha.h) and [pariksha/pariksha.c](../pariksha/pariksha.c): how tests register, check and report
+5. [tests/dma/test_dma_control.c](../tests/dma/test_dma_control.c): a test written once for every platform
+6. [mula/link.ld](../mula/link.ld), [mula/start.S](../mula/start.S): what runs before `main`
+7. [mula/trap_entry.S](../mula/trap_entry.S), [mula/trap.c](../mula/trap.c): the trap path
+8. [mula/clint.c](../mula/clint.c), [mula/plic.c](../mula/plic.c), [mula/mmu_sv32.c](../mula/mmu_sv32.c): the drivers
+9. [vahini/rtl/vahini.v](../vahini/rtl/vahini.v), [vahini/rtl/vahini_apb.v](../vahini/rtl/vahini_apb.v): the RTL and its FSM
+10. [pratibimba/pratibimba.c](../pratibimba/pratibimba.c): the reference model
+11. [harness/verilator/setu_rtl.cpp](../harness/verilator/setu_rtl.cpp), [mem_model.h](../harness/verilator/mem_model.h): the rtl platform
+12. [sakshi/test_vahini.py](../sakshi/test_vahini.py), then [scoreboard.py](../sakshi/scoreboard.py), [stimulus.py](../sakshi/stimulus.py), [coverage.py](../sakshi/coverage.py)
+13. [vahini/mutants.md](../vahini/mutants.md), [docs/BUGS_FOUND.md](BUGS_FOUND.md): how the tests were proven not vacuous
+14. [harness/ibex/rtl/nikasha_ibex_system.sv](../harness/ibex/rtl/nikasha_ibex_system.sv), [setu/ibex/setu_ibex.c](../setu/ibex/setu_ibex.c): Phase 4
+15. [docs/DESIGN.md](DESIGN.md) and [docs/RESULTS.md](RESULTS.md): every decision and every number
+
 ---
 
 ## Quizzes
@@ -252,4 +284,21 @@ The honest gaps: no emulator, FPGA or silicon; no caches; one small IP block, no
 3. START clears DONE by itself (spec C3), so the random regression never had to W1C-clear DONE, and the bug was invisible to it. The mutant revealed a gap in the testbench; deleting it would hide the gap. The fix was random W1C checks.
 4. A "heavy" setting can, by chance, grant immediately for a short operation. Counting configured levels would claim heavy back-pressure was tested when it never stalled.
 5. `make sakshi SEED=137` (or `run_sakshi.py --seed 137`). Each seed derives all its randomness (stimulus and responder timing) from the seed alone and starts from a reset DUT and model. The run prints the seed's cycle count, which must match the regression's line for that seed (checked for seed 7: 42400 both times).
+</details>
+
+### Phase 4
+
+1. On Ibex, what does a test's `setu_write32(setu_dma_base() + VAHINI_CTRL, ...)` turn into, all the way down to Vahini's pins?
+2. Why does Mula use a vector table on Ibex but direct-mode `mtvec` on QEMU? Why does the table have no `.align` directive?
+3. Every CSR access was illegal at first. What was the root cause, and why wouldn't a 4-state simulator have shown it?
+4. Why are the MMU tests reported as SKIP on Ibex and not just left out of the Ibex image?
+5. How does a bus-error DMA test work on Ibex, where there is no error-injection knob?
+
+<details><summary>Answers</summary>
+
+1. A RISC-V `sw` on Ibex's data port → our bus decodes `0x0003_0xxx` → the APB bridge grants it, runs a setup phase (PSEL=1, PENABLE=0) and an access phase (PENABLE=1, until PREADY) → Vahini's register block sees `psel & penable & pwrite` and updates CTRL → the bridge returns `rvalid` to the core.
+2. Ibex implements only vectored mode, so the table holds 32 jumps to the same entry; QEMU's interrupts would go to `base + 4*cause` in vectored mode, so QEMU uses direct mode. On RISC-V, `.align` in code reserves worst-case padding for linker relaxation, which pushed the table past the reset vector at +0x80. The linker script places and asserts the alignment instead.
+3. Ibex uses asynchronous resets and a gated clock; the harness held `rst_ni` low from time zero. In 2-state Verilator, a signal that starts at 0 has no falling edge, so the async reset never ran, and the privilege register stayed 0 (U-mode). A 4-state simulator starts signals at X, and X→0 counts as a negedge, so the reset would have happened by accident.
+4. A skipped test with a reason is evidence: the matrix shows each test on each platform and why it didn't run. A test left out of the build silently shrinks the "same test everywhere" claim without anyone noticing.
+5. The first address past RAM (`0x0020_0000`) is unmapped; the bus answers any access there, from the CPU or from Vahini, with an error. `setu_mem_error_addr()` returns that address, so the same three bus-error tests run unchanged.
 </details>
