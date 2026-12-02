@@ -15,6 +15,9 @@ jobs:
 
       - name: Install toolchain (same packages as docs/ENVIRONMENT.md)
         run: |
+          # The man-db trigger re-indexes every man page after each install;
+          # on the first run it took most of a 12-minute apt step.
+          sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential file gcc-riscv64-unknown-elf qemu-system-misc \
