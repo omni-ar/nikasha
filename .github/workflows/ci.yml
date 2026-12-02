@@ -9,7 +9,7 @@ jobs:
     # Same Ubuntu release as the dev machine (WSL2 Ubuntu 24.04), so apt
     # gives the same pinned versions that scripts/check-env.sh expects.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -32,5 +32,19 @@ jobs:
       - name: Lint
         run: make lint
 
+      - name: Runner unit tests
+        run: make test-runner
+
       - name: Test (qemu)
         run: make test PLATFORM=qemu
+
+      - name: Negative control (a planted failure must turn the run red)
+        run: make test-negative
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit
+          path: build/*/junit.xml
+          if-no-files-found: ignore
