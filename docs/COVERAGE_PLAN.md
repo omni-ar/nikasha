@@ -22,6 +22,7 @@ Written before the testbench. It lists what the constrained-random regression mu
 | | | | **Total** | **25** |
 
 Notes:
+- `chain_len` (note added after implementation): it is sampled only for chain operations that ran to completion (DONE), which is stricter than "per chain operation" above. See DESIGN.md D22.
 - `len` buckets are in bytes; all legal lengths are multiples of 4, so `65–1024` starts at 68 in practice. The generator caps lengths at 2048 to keep run time down.
 - `err_code` 1 and 2 can come from START-time checks or from a fetched descriptor; either counts.
 - `abort_timing` uses the fraction of the operation's total bytes that BYTES_DONE reports. An abort written after the operation already finished is not an abort and isn't sampled.
