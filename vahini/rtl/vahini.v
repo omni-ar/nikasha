@@ -105,18 +105,37 @@ module vahini (
     reg [31:0] d_next_q;      // fetched descriptor word 3: next address and flags
     reg        abort_q;       // ABORT requested; acted on at the next word boundary (C7)
 
+    reg        rd_stalled_q;  // the current word's read waited for a grant (used by mutant 7 only)
+
+    // ---- Planted bugs (Phase 3 mutation check) ------------------------------
+    // Each NIKASHA_MUT_* define injects one deliberate bug; none is defined in
+    // a normal build. The testbench must catch every one (vahini/mutants.md).
+`ifdef NIKASHA_MUT_DESC_LAST_IGNORED
+    wire d_last    = 1'b0;          // MUTANT 3: LAST bit ignored, chain runs on
+`else
     wire d_last    = d_next_q[0];   // LAST: this descriptor ends the chain
+`endif
     wire d_irq     = d_next_q[1];   // IRQ_ON_COMPLETE: set DONE mid-chain (C8)
     wire unused_desc_rsvd = ^d_next_q[3:2];   // reserved flag bits, ignored (spec section 3)
+`ifdef NIKASHA_MUT_LEN_OFF_BY_ONE
+    wire last_word = (remaining_q == 32'd0);  // MUTANT 1: copies one word too many
+`else
     wire last_word = (remaining_q == 32'd4);
+`endif
 
     // Parameter checks for an accepted START (C5).
     wire single_misaligned = (src[1:0] != 2'b00) || (dst[1:0] != 2'b00);
-    wire single_bad_len    = (len == 32'd0) || (len[1:0] != 2'b00);
     wire chain_misaligned  = (desc_ptr[3:0] != 4'd0);
     // Checks on a fetched descriptor (C5).
     wire desc_misaligned   = (d_src_q[1:0] != 2'b00) || (d_dst_q[1:0] != 2'b00);
+`ifdef NIKASHA_MUT_NO_ERR_LEN
+    wire single_bad_len    = 1'b0;    // MUTANT 6: error code 2 never raised
+    wire desc_bad_len      = 1'b0;
+    wire unused_len_checks = ^{len[1:0], d_len_q[1:0]};
+`else
+    wire single_bad_len    = (len == 32'd0) || (len[1:0] != 2'b00);
     wire desc_bad_len      = (d_len_q == 32'd0) || (d_len_q[1:0] != 2'b00);
+`endif
 
     // ---- next-state logic and result pulses --------------------------------
     always @(*) begin
@@ -248,8 +267,16 @@ module vahini (
             d_next_q     <= 32'd0;
             abort_q      <= 1'b0;
             bytes_done_q <= 32'd0;
+            rd_stalled_q <= 1'b0;
         end else begin
             state_q <= state_d;
+
+            // Did this word's read have to wait for its grant? Cleared once
+            // the word's write completes. Only mutant 7 looks at it.
+            if (state_q == S_RD_REQ && !mem_gnt)
+                rd_stalled_q <= 1'b1;
+            else if (state_q == S_WR_WAIT && mem_rvalid)
+                rd_stalled_q <= 1'b0;
 
             // Abort request: recorded while busy, forgotten when idle again.
             if (start || state_d == S_IDLE)
@@ -310,6 +337,12 @@ module vahini (
 
                 default: ;
             endcase
+
+`ifdef NIKASHA_MUT_ABORT_NO_BYTES
+            // MUTANT 5: an abort loses the progress count.
+            if (err_set && err_code == ERR_ABORT)
+                bytes_done_q <= 32'd0;
+`endif
         end
     end
 
@@ -321,7 +354,16 @@ module vahini (
     assign mem_addr  = (state_q == S_DESC_REQ) ? (desc_addr_q + {28'd0, desc_idx_q, 2'b00}) :
                        (state_q == S_WR_REQ)   ? cur_dst_q : cur_src_q;
     assign mem_wdata = data_q;
+`ifdef NIKASHA_MUT_LANE_LOST_UNDER_BACKPRESSURE
+    // MUTANT 7: after a stalled read, the write drops byte lane 3. Only write
+    // requests are affected and rd_stalled_q cannot change during one, so
+    // the byte enables stay fixed for the whole request: the protocol stays
+    // legal and only the data is wrong. It is the scoreboard's job to notice.
+    assign mem_be    = (state_q == S_WR_REQ && rd_stalled_q) ? 4'b0111 : 4'b1111;
+`else
     assign mem_be    = 4'b1111;
+    wire   unused_rd_stalled = rd_stalled_q;
+`endif
 
 endmodule
 

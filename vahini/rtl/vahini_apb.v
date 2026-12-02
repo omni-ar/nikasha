@@ -124,8 +124,11 @@ module vahini_apb (
                 err_q      <= 1'b0;
                 err_code_q <= 4'd0;
             end else if (wr_status) begin
+`ifndef NIKASHA_MUT_DONE_NO_W1C
                 if (pwdata[ST_DONE])
                     done_q <= 1'b0;
+`endif
+                // (MUTANT 2, NIKASHA_MUT_DONE_NO_W1C: the DONE clear above is missing.)
                 if (pwdata[ST_ERR]) begin
                     err_q      <= 1'b0;
                     err_code_q <= 4'd0;     // ERR_CODE is cleared together with ERR
@@ -166,7 +169,12 @@ module vahini_apb (
     assign len_o      = len_q;
     assign desc_ptr_o = desc_ptr_q;
     // Level interrupt: follows the registers combinationally (C11).
+`ifdef NIKASHA_MUT_IRQ_WITHOUT_EN
+    assign irq_o      = done_q | err_q;          // MUTANT 4: IRQ_EN ignored
+    wire   unused_irq_en = irq_en_q;
+`else
     assign irq_o      = irq_en_q & (done_q | err_q);
+`endif
 
 endmodule
 
