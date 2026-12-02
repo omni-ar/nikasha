@@ -1,0 +1,5 @@
+# Python packages for the project venv (.venv). Versions are the ones
+# verified in docs/ENVIRONMENT.md; scripts/check-env.sh checks them.
+cocotb==2.1.0
+cocotb-coverage==2.0
+pytest==9.2.0
