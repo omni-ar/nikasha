@@ -16,6 +16,18 @@
     .endr
 .endm
 
+/* Overwrite every caller-saved register (except a0, which carries the
+ * frame pointer) with a recognisable junk value before calling C. If a
+ * register were missing from RESTORE_GPRS, the interrupted code would then
+ * always see junk, instead of the bug hiding behind a handler that
+ * happens not to touch that register. trap_preserves_registers relies on it. */
+.macro POISON_CALLER_SAVED
+    li      ra, 0xBAD00001
+    .irp r, t0,t1,t2,t3,t4,t5,t6,a1,a2,a3,a4,a5,a6,a7
+    li      \r, 0xBAD0BAD0
+    .endr
+.endm
+
 .macro RESTORE_GPRS
     .irp n, 1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     lw      x\n, \n*4(sp)
@@ -45,6 +57,7 @@ mula_trap_entry:
     csrr    t0, mstatus
     sw      t0, FRAME_STATUS(sp)
 
+    POISON_CALLER_SAVED
     mv      a0, sp
     call    mula_trap_handler
 
@@ -76,6 +89,7 @@ mula_strap_entry:
     csrr    t0, sstatus
     sw      t0, FRAME_STATUS(sp)
 
+    POISON_CALLER_SAVED
     mv      a0, sp
     call    mula_strap_handler
 

@@ -140,29 +140,36 @@ TEST(trap_misaligned_amo, CAP_TRAPS)
 }
 
 /* A trap is invisible to the interrupted code: every register must come
- * back unchanged. Load known values into all temporaries, trap, and read
- * them back. This catches a missing save/restore in trap_entry.S. */
+ * back unchanged. Load known values into the temporaries and argument
+ * registers, trap, and read them back. trap_entry.S poisons these
+ * registers before calling C, so a missing restore always shows up. */
 TEST(trap_preserves_registers, CAP_TRAPS)
 {
-    uint32_t out[7];
+    uint32_t out[14];
     mula_trap_expect();
     __asm__ volatile(
         "li t0, 0x10101010\n li t1, 0x21212121\n li t2, 0x32323232\n"
         "li t3, 0x43434343\n li t4, 0x54545454\n li t5, 0x65656565\n"
         "li t6, 0x76767676\n"
+        "li a1, 0x81818181\n li a2, 0x92929292\n li a3, 0xa3a3a3a3\n"
+        "li a4, 0xb4b4b4b4\n li a5, 0xc5c5c5c5\n li a6, 0xd6d6d6d6\n"
+        "li a7, 0xe7e7e7e7\n"
         "ecall\n"
         "sw t0, 0(%0)\n sw t1, 4(%0)\n sw t2, 8(%0)\n sw t3, 12(%0)\n"
         "sw t4, 16(%0)\n sw t5, 20(%0)\n sw t6, 24(%0)\n"
-        :: "r"(out) : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "memory");
+        "sw a1, 28(%0)\n sw a2, 32(%0)\n sw a3, 36(%0)\n sw a4, 40(%0)\n"
+        "sw a5, 44(%0)\n sw a6, 48(%0)\n sw a7, 52(%0)\n"
+        :: "r"(out)
+        : "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+          "a1", "a2", "a3", "a4", "a5", "a6", "a7", "memory");
     mula_trap_expect_clear();
+    static const uint32_t expect[14] = {
+        0x10101010u, 0x21212121u, 0x32323232u, 0x43434343u, 0x54545454u,
+        0x65656565u, 0x76767676u, 0x81818181u, 0x92929292u, 0xa3a3a3a3u,
+        0xb4b4b4b4u, 0xc5c5c5c5u, 0xd6d6d6d6u, 0xe7e7e7e7u };
     CHECK_EQ(mula_last_trap.count, 1);
-    CHECK_EQ(out[0], 0x10101010u);
-    CHECK_EQ(out[1], 0x21212121u);
-    CHECK_EQ(out[2], 0x32323232u);
-    CHECK_EQ(out[3], 0x43434343u);
-    CHECK_EQ(out[4], 0x54545454u);
-    CHECK_EQ(out[5], 0x65656565u);
-    CHECK_EQ(out[6], 0x76767676u);
+    for (unsigned i = 0; i < 14; i++)
+        CHECK_EQ(out[i], expect[i]);
 }
 
 /* Trap entry must clear mstatus.MIE and mret must restore it from MPIE.
