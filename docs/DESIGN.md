@@ -93,3 +93,34 @@ Each entry gives the decision, the reason, and what would change it. Entries are
 **Found by a planted bug:** removing the guard write from `clint_set_mtimecmp` survived the original timer tests. No test created the case where a half-updated 64-bit compare value is in the past.
 
 **Decision:** `timer_mtimecmp_update_never_glitches` performs two updates chosen so that a naive write order exposes a past value: (H+1):0 → H:soon, then H:soon → (H+1):0x10. It requires that no interrupt fires. It kills both naive orders (`mtimecmp_no_guard`, `mtimecmp_low_then_high`). QEMU delivers the interrupt between the two MMIO stores, so the test works without special QEMU options. (I expected otherwise and checked before relying on it.)
+
+## D15. Vahini spec clarifications
+
+The brief fixes the register map, error codes and the main semantics. Thirteen gaps were closed in [VAHINI_SPEC.md](VAHINI_SPEC.md) section 7 **before** any RTL was written, without adding registers, bits or codes. The ones most likely to matter:
+
+- **C3:** an accepted START clears DONE/ERR/ERR_CODE/BYTES_DONE, so back-to-back transfers need no W1C.
+- **C5:** check order. Alignment comes before length, and START-time errors never set BUSY.
+- **C7:** abort finishes the access in flight, including the write half of a word already read.
+- **C8:** IRQ_ON_COMPLETE on a non-last descriptor sets DONE while BUSY stays 1. This keeps the brief's IRQ formula unchanged.
+
+## D16. One register-map header for tests, model and testbench
+
+`vahini/include/vahini_regs.h` holds offsets and bits. Tests include it, but never `pratibimba.h`: a test that shared code with the model could not catch a bug in that shared code.
+
+## D17. RTL bug found in review: START used the stored MODE
+
+**Symptom (by inspection):** `vahini_apb` produced `start_o` in the same cycle as the CTRL write, but the engine read `mode_q`, which only updates at the end of that write. Software writes `START | MODE` in one access, so a descriptor-chain START would have been checked and run as a single transfer.
+
+**How it was found:** writing Pratibimba forced the question "which MODE does START use?". It was **not** found by a test, because the RTL had not run yet. The fix exports the MODE bit of the same write (`start_mode_o = pwdata[CTRL_MODE]`). Reintroducing the bug makes 5 directed tests fail (RESULTS.md, Phase 2). This is recorded here rather than in `BUGS_FOUND.md`, which is reserved for bugs the testbench found.
+
+## D18. Model time: one step per register access
+
+Pratibimba has no clock. On the `model` platform, every `setu_read32`/`setu_write32` first advances the engine by one step (one word or one descriptor fetch). Polling STATUS therefore shows progress, and an ABORT written right after START lands mid-transfer, as it does on the RTL. Tests never depend on exactly how far a transfer got; they check consistency, e.g. memory matches BYTES_DONE.
+
+## D19. RTL harness design
+
+- **APB driver:** a real two-phase transfer (setup, then access, waiting for `pready`), so register access goes through the same path software would use.
+- **Memory model:** seeded `std::mt19937` drives the grant delay (back-pressure) and response latency. When `mem_rvalid` is low, `mem_rdata` carries garbage (`0xBADC0DE5`), so an engine that samples data without `rvalid` gets wrong data and fails a test.
+- **Protocol checker** in the memory model: request fields must be stable from `mem_req` until `mem_gnt`, addresses word-aligned, byte enables `1111`, at most one request outstanding. A violation is a FATAL line, which the runner turns into a failed run.
+- The **seed and back-pressure level** are printed at start (`PARIKSHA INFO rtl seed=...`), so any run can be reproduced.
+- **Test objects are linked as objects, not an archive.** Nothing refers to a test by name, so the linker would drop archive members, and their `TEST()` registrations with them.
