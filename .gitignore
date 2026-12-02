@@ -1,0 +1,23 @@
+# Project brief: personal notes, never published
+system.md
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Build outputs (everything generated goes under build/)
+build/
+
+# Simulator outputs
+sim_build/
+obj_dir/
+results.xml
+*.vcd
+*.fst
+
+# Editors / OS
+.vscode/
+*.swp
+.DS_Store
