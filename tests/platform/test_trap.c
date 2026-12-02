@@ -123,6 +123,10 @@ TEST(trap_misaligned_load_store_handled_by_platform, CAP_TRAPS)
  * misaligned). Either is accepted; docs/DESIGN.md records the discrepancy. */
 TEST(trap_misaligned_amo, CAP_TRAPS)
 {
+#if !defined(__riscv_atomic)
+    /* Built without the A extension (Ibex is RV32IMC): no AMO to test. */
+    SKIP("no A extension in this build");
+#else
     uint32_t addr, old;
     uintptr_t p = (uintptr_t)&words[2] + 2;
     mula_trap_expect();
@@ -137,6 +141,7 @@ TEST(trap_misaligned_amo, CAP_TRAPS)
     CHECK_EQ(mula_last_trap.tval, p);
     /* The faulting AMO must not have modified memory. */
     CHECK_EQ(words[2], 0xBBAA9988u);
+#endif
 }
 
 /* A trap is invisible to the interrupted code: every register must come
