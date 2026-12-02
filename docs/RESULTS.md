@@ -235,3 +235,7 @@ Commit `7bdfb73`, clean build of each platform. Vahini, Pratibimba, Sakshi, the 
 | `make test PLATFORM=ibex` | 33 | 0 | 19 | 20.4 s | 926,442 |
 | `make test-ibex-negative` | 33 | 1 (planted) | 19 | 6.4 s | 930,786 |
 | `make mutants-mula` | 12/12 mutants killed | | | 137 s | |
+
+## Bugs
+
+Genuine RTL or model bugs found by the testbench: **0**. One RTL bug (START checked against the stored MODE bit) was found by **code review** before the RTL was first simulated. Three planted bugs first survived and exposed gaps in the tests, all fixed. Details: [BUGS_FOUND.md](BUGS_FOUND.md).
