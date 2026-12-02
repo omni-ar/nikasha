@@ -82,3 +82,52 @@ Two of these exposed real gaps in the tests before they were fixed (see [DESIGN.
 ### CI
 
 GitHub Actions, `ubuntu-24.04`: check-env, lint, runner unit tests, `make test PLATFORM=qemu` and `make test-negative`. The latest run is on the repository's Actions page.
+
+## Phase 2: same DMA tests on model and RTL
+
+Commit `32fce72`, clean working tree, 2026-12-02.
+
+### One test source, three platforms
+
+```
+make clean
+make test PLATFORM=qemu
+make test PLATFORM=model
+make test PLATFORM=rtl
+```
+
+The 25 directed DMA tests in `tests/dma/` (4 source files) are compiled unchanged into all three images.
+
+| Platform | What runs the DMA tests | Pass | Fail | Skip | Build + run |
+|---|---|---|---|---|---|
+| `qemu` | (no DMA engine) | 27 platform tests | 0 | 25 DMA tests, reason `missing CAP_DMA` | 3.77 s |
+| `model` | Pratibimba (C reference model) | 25 | 0 | 0 | 2.48 s |
+| `rtl` | Vahini RTL in Verilator, APB BFM, random-latency memory | 25 | 0 | 0 | 11.54 s (incl. Verilator build) |
+
+### RTL across back-pressure levels and seeds
+
+```
+NIKASHA_BP=<none|light|heavy> NIKASHA_SEED=<n> make test PLATFORM=rtl
+```
+
+Back-pressure levels: none = grant immediately, response after 1 cycle; light = 0–2 cycle grant delay, 1–3 cycle latency; heavy = 0–8 and 1–8.
+
+| Back-pressure | Seeds | Result (each seed) | Total cycles per run |
+|---|---|---|---|
+| none | 1–5 | 25/25 pass | 11819 (identical: no randomness used) |
+| light | 1–5 | 25/25 pass | 22823 – 23100 |
+| heavy | 1–5 | 25/25 pass | 53542 – 54281 |
+
+The harness also checks the memory protocol on every cycle (request stable until grant, word-aligned, one outstanding request). No violation was reported in any run.
+
+### Lint
+
+```
+make lint
+```
+
+`verilator --lint-only -Wall --top-module vahini vahini/rtl/*.v`: no warnings.
+
+### A bug found in review, and the tests that catch it
+
+While writing Pratibimba, I found that the RTL checked START's parameters against the stored MODE bit, not the MODE bit in the same CTRL write ([DESIGN.md](DESIGN.md) D17). It was fixed before the first RTL run. Reintroducing it on purpose makes 5 directed tests fail on `rtl`: both chain tests, `dma_error_4_misaligned_descriptor_pointer`, `dma_error_bad_descriptor_fields` and `dma_error_3_bus_error_on_descriptor_fetch`.
