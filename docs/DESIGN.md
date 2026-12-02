@@ -124,3 +124,29 @@ Pratibimba has no clock. On the `model` platform, every `setu_read32`/`setu_writ
 - **Protocol checker** in the memory model: request fields must be stable from `mem_req` until `mem_gnt`, addresses word-aligned, byte enables `1111`, at most one request outstanding. A violation is a FATAL line, which the runner turns into a failed run.
 - The **seed and back-pressure level** are printed at start (`PARIKSHA INFO rtl seed=...`), so any run can be reproduced.
 - **Test objects are linked as objects, not an archive.** Nothing refers to a test by name, so the linker would drop archive members, and their `TEST()` registrations with them.
+
+## D20. Sakshi structure
+
+- **One simulation, many seeds.** Starting Icarus and Python costs seconds, so each simulation runs a list of seeds back to back, with a DUT reset, a model reset and a fresh seed-derived memory image between seeds. Every seed is independent, so `--seed N` reproduces seed N exactly: same operations, same back-pressure decisions, same cycle count. This was checked: seed 7 took 42400 cycles both in the sharded 200-seed run and alone.
+- **Parallel shards.** `run_sakshi.py` builds once and splits the seeds across `--jobs` simulations. Results and coverage are merged by summing per-bin hit counts that each shard prints.
+- **Verdict from content, not exit codes** (D5): each shard must produce its SUMMARY line and a clean `results.xml`, and every requested seed must report.
+- **Driver/monitor/scoreboard separation.** The APB driver and memory responder *drive*; the monitor only *observes* (protocol checks and stall counting, sampled at the rising edge where the DUT samples); the scoreboard only *compares*. The monitor never trusts the responder to have behaved.
+- **Responder randomness is separate from stimulus randomness.** Each operation gets its own responder seed drawn from the seed's generator, so a change in timing can't shift which operations are generated.
+
+## D21. Scoreboard rule for aborts
+
+An ABORT lands asynchronously, so the model can't know which word it landed on. If the RTL reports code 5, the model is stepped until its BYTES_DONE equals the RTL's and then aborted. Otherwise the model runs without the abort: the abort either came after the end, or an error or the final word beat it (spec C7). Then everything is compared: memory, STATUS, BYTES_DONE, CTRL and IRQ. This only accepts an RTL abort point that is *consistent*: the memory must hold exactly what the model wrote up to that byte count. That is how the `ABORT_NO_BYTES` mutant is caught, through memory.
+
+## D22. Coverage is sampled from results, not intentions
+
+Segment lengths count only if the engine actually started copying the segment (from BYTES_DONE). Back-pressure bins come from stall cycles the monitor counted, not from the configured level. Abort timing comes from the BYTES_DONE the RTL reported. A generator that *meant* to hit a bin but didn't can't close coverage.
+
+`chain_len` is sampled only for chains that ran to completion (DONE), which is stricter than "per chain operation" in the plan's first wording.
+
+## D23. Mutant 7 had to be made protocol-legal
+
+The first version of `LANE_LOST_UNDER_BACKPRESSURE` derived `mem_be` from a stall flag that could change while a *read* request was waiting for its grant. The directed harness's protocol checker caught that as "request changed while waiting for grant", so it was a protocol bug, not the intended data bug. The mutant now affects only write requests, during which the flag can't change. Sakshi catches it through the data (memory differs by 3 bytes). The directed harness also rejects it, because its memory model requires `mem_be = 4'b1111`, which is stricter than the Ibex protocol.
+
+## D24. Regression size and run time
+
+The full regression is 200 seeds × 20 operations. On the dev machine (16 cores) it takes about 4–5 minutes with 12–16 shards. Cocotb on Icarus runs about 3,000 cycles per second per process here, because every cycle wakes Python several times (clock, responder, monitor). CI runs 24 seeds (`make regress-ci`) plus the mutant check, to stay well under 10 minutes on a 4-core runner. The full regression is run locally and recorded in RESULTS.md with its commit.
