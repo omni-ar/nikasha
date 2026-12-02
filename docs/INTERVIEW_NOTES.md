@@ -96,6 +96,42 @@ The fault type follows the access: instruction fetch 12, load 13, store/AMO 15. 
 
 Linker script sections: `.text` (with `.text.init` first so `_start` sits exactly at `0x8000_0000`), `.rodata`, `pariksha_tests` (the test registry, `KEEP` so the linker can't discard it), `.data` (+ `.sdata` near `gp`), `.bss` (NOLOAD, zeroed by start.S), `.stack`.
 
+## 7. DMA basics, and what changes once caches exist
+
+A **DMA engine** copies memory without the CPU touching each word. Software programs source, destination and length (or a chain of descriptors), starts it, and gets an interrupt or polls a status bit when it's done. The CPU is free while the copy runs.
+
+Vahini ([vahini.v](../vahini/rtl/vahini.v)) is deliberately simple: one request outstanding at a time, word-aligned only, read one word, then write it. A real engine would pipeline several requests, use bursts, and handle byte alignment.
+
+**Descriptor chains** let software queue several transfers in memory, as a linked list: `src, dst, len, next|flags`. That's how network cards and storage controllers work, using ring buffers of descriptors.
+
+**Once caches exist** (Vahini has none, see README "what's not covered"):
+- **CPU writes source data, then starts DMA:** the data may still be sitting in the CPU's cache, not in memory. Software must **clean (flush)** those lines first, or the engine reads stale memory.
+- **DMA writes the destination, then the CPU reads it:** the CPU may hit old cached copies. Software must **invalidate** those lines (before the transfer, and often after) or it reads stale data.
+- **Coherent interconnects** (snooping, ACE/CHI) make the hardware do this instead, at a cost in complexity.
+- **Partial cache lines:** if a buffer shares a cache line with unrelated data, invalidating it can destroy that data. That's why DMA buffers are cache-line aligned.
+
+## 8. APB timing
+
+APB is a simple, non-pipelined register bus. One transfer takes at least two cycles:
+1. **Setup phase:** `PSEL = 1`, `PENABLE = 0`, address, direction and write data are valid.
+2. **Access phase:** `PENABLE = 1`. The transfer completes at the rising edge where `PREADY = 1`. A slave can insert wait states by holding `PREADY` low.
+
+Read data must be valid during the access phase, when `PREADY` is high. `PSLVERR` reports an error at the same time. Vahini has zero wait states and never errors (spec C1); the harness's APB driver still waits on `PREADY` ([setu_rtl.cpp](../harness/verilator/setu_rtl.cpp)).
+
+APB3 added `PREADY` and `PSLVERR` to the original APB. APB4 adds `PSTRB` (byte strobes) and `PPROT`.
+
+**Request/grant (Vahini's memory side, Ibex style)** is different: `req` stays high until `gnt`; address and data must be stable meanwhile (back-pressure); each granted request later gets exactly one `rvalid` (latency). The harness checks this rule on every cycle.
+
+## 9. Why the reference model is shared, not duplicated
+
+Pratibimba is one C model used two ways: linked into the `model` platform, and loaded through `ctypes` by the cocotb scoreboard (Phase 3).
+
+If the scoreboard had its own Python model, there would be three implementations of the spec (RTL, C model, Python model). The two models could drift, and a test could pass against one and fail against the other with nobody sure which is right. One model means one interpretation of the spec to keep in sync with [VAHINI_SPEC.md](VAHINI_SPEC.md).
+
+The **model is transaction-level**: no clock, it advances one step (one word or one descriptor fetch) at a time. It defines *what* the result must be, not *when*. That's why the comparison is on final state (memory image, STATUS, ERR_CODE, BYTES_DONE), not on cycle-by-cycle signals.
+
+**Writing the second implementation finds spec bugs.** Writing the model made me ask "which MODE does START use?", and the answer exposed a real RTL bug before the RTL ever ran (DESIGN.md D17).
+
 ---
 
 ## Quizzes
@@ -132,4 +168,21 @@ Linker script sections: `.text` (with `.text.init` first so `_start` sits exactl
 3. The UART holds its interrupt line high while data is waiting. If a byte is left behind, the source becomes pending again right after complete, causing an extra interrupt. Leaving data in the FIFO can also lose bytes.
 4. Cause 13 (load page fault). `stval` = `0x4000_1000`, the faulting virtual address. It reached S-mode because `medeleg` bit 13 delegates load page faults to S-mode. Without delegation every trap goes to M-mode.
 5. Relaxation can rewrite an address computation into a single `gp`-relative instruction. For the instruction that *sets* `gp`, that would use `gp` before it has a value.
+</details>
+
+### Phase 2
+
+1. Software writes `CTRL = START | MODE` in one APB write. Why did the first RTL version get this wrong, and why did writing the C model expose it?
+2. A transfer has SRC = 0x100, DST = 0x108, LEN = 32, overlapping. What ends up in DST, and why is that "correct"?
+3. Why does the harness drive `mem_rdata = 0xBADC0DE5` when `mem_rvalid` is low?
+4. A test writes ABORT right after START. Why can't the test assert an exact BYTES_DONE value, and what does it check instead?
+5. Why are the test objects passed to the linker as `.o` files and not as a `.a` archive?
+
+<details><summary>Answers</summary>
+
+1. The register block produced the START pulse during the write, but the stored `mode_q` only updates at the end of that write, so the engine saw the old MODE. The model forced the question "which MODE does START use?" and the answer was "the one in this write". Fix: `start_mode_o = pwdata[CTRL_MODE]`.
+2. A forward word copy re-reads words it has already written: the first 8 bytes of the source repeat through the destination ("smearing"). The spec defines overlap as a forward copy (section 5), and the test compares against a reference forward copy, not memmove.
+3. So an engine that samples read data without waiting for `rvalid` gets obviously wrong data and fails, instead of passing by luck because the right value happened to be there.
+4. Where the abort lands depends on timing, which differs between model and RTL and between seeds. The test checks consistency: ERR with code 5, BYTES_DONE < LEN and a multiple of 4, memory copied for exactly BYTES_DONE bytes and untouched after.
+5. The linker only pulls archive members that resolve a referenced symbol. Nothing references a test by name (they register through the `pariksha_tests` section), so archive members would be dropped silently, and the run would report fewer tests.
 </details>
