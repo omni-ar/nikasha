@@ -23,7 +23,7 @@ RV_ARCH  := -march=rv32imac_zicsr -mabi=ilp32
 # -ffreestanding: no hosted libc assumptions (GCC still supplies stdint.h etc).
 # -mcmodel=medany: PC-relative addressing, so code at 0x8000_0000 links cleanly.
 RV_CFLAGS := $(RV_ARCH) -mcmodel=medany -ffreestanding -std=gnu11 -O2 -g \
-             -Wall -Wextra -Werror -Imula/include -Isetu/include -Ipariksha
+             -Wall -Wextra -Werror -Imula/include -Isetu/include -Ipariksha -Ivahini/include
 # --no-warn-rwx-segments: one RAM region holds code and data, so a single
 # RWX segment is expected on bare metal (there is no loader to enforce W^X).
 RV_LDFLAGS := $(RV_ARCH) -nostdlib -nostartfiles -T mula/link.ld -Wl,--no-warn-rwx-segments
@@ -38,11 +38,39 @@ MULA_SRCS := mula/start.S mula/trap_entry.S mula/trap.c mula/exit.c mula/libc_mi
              mula/uart_ns16550.c mula/clint.c mula/plic.c mula/mmu_sv32.c
 PARIKSHA_SRCS := pariksha/pariksha.c pariksha/pk_printf.c pariksha/pariksha_main.c
 SETU_QEMU_SRCS := setu/qemu/setu_qemu.c
-TESTS_QEMU := $(sort $(wildcard tests/platform/*.c)) \
+# The DMA tests are built into the QEMU image too: it has no CAP_DMA, so
+# they report SKIP with the reason, which is what the capability matrix shows.
+TESTS_DMA := $(sort $(wildcard tests/dma/*.c))
+TESTS_QEMU := $(sort $(wildcard tests/platform/*.c)) $(TESTS_DMA) \
               $(if $(NEGATIVE_CONTROL),tests/pariksha/negative_control.c)
 
 QEMU_SRCS := $(MULA_SRCS) $(SETU_QEMU_SRCS) $(PARIKSHA_SRCS) $(TESTS_QEMU)
 QEMU_OBJS := $(patsubst %,$(QEMU_DIR)/obj/%.o,$(QEMU_SRCS))
+
+# ---- host platforms: model and rtl -------------------------------------------
+HOST_CC     := gcc
+HOST_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
+               -Isetu/include -Ipariksha -Ivahini/include -Ipratibimba
+
+# Pratibimba, built two ways from one source: a static library for the
+# model platform and a shared library for the cocotb scoreboard (ctypes).
+PRAT_DIR := $(BUILD)/pratibimba
+PRAT_A   := $(PRAT_DIR)/libpratibimba.a
+PRAT_SO  := $(PRAT_DIR)/libpratibimba.so
+
+MODEL_DIR  := $(BUILD)/model
+MODEL_BIN  := $(MODEL_DIR)/nikasha_model
+MODEL_SRCS := $(TESTS_DMA) $(PARIKSHA_SRCS) setu/model/setu_model.c
+MODEL_OBJS := $(patsubst %,$(MODEL_DIR)/obj/%.o,$(MODEL_SRCS))
+
+# rtl: the same C test objects, linked into a Verilator-built executable
+# whose Setu implementation (harness/verilator) drives the Vahini RTL.
+RTL_DIR    := $(BUILD)/rtl
+RTL_BIN    := $(RTL_DIR)/obj/nikasha_rtl
+RTL_CSRCS  := $(TESTS_DMA) $(PARIKSHA_SRCS)
+RTL_COBJS  := $(patsubst %,$(RTL_DIR)/c/%.o,$(RTL_CSRCS))
+HARNESS    := harness/verilator/setu_rtl.cpp
+HARNESS_H  := harness/verilator/mem_model.h
 
 # ---- sources for lint --------------------------------------------------------
 SH_SRCS  := $(wildcard scripts/*.sh)
@@ -50,7 +78,7 @@ PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './bui
 RTL_SRCS := $(wildcard vahini/rtl/*.v)
 
 .PHONY: help venv check-env lint test test-qemu test-model test-rtl test-negative \
-        test-runner mutants-mula clean
+        test-runner mutants-mula pratibimba clean
 
 help:
 	@echo "Nikasha targets:"
@@ -86,8 +114,7 @@ lint:
 	@if [ -n "$(PY_SRCS)" ]; then $(PY) -m py_compile $(PY_SRCS) && echo "  ok"; \
 	 else echo "  no Python sources yet"; fi
 	@echo "lint: rtl"
-	@if [ -n "$(RTL_SRCS)" ]; then verilator --lint-only -Wall $(RTL_SRCS) && echo "  ok"; \
-	 else echo "  no RTL yet (Vahini arrives in Phase 2)"; fi
+	@verilator --lint-only -Wall --top-module vahini $(RTL_SRCS) && echo "  verilator -Wall clean"
 
 # ---- tests -------------------------------------------------------------------
 test:
@@ -114,8 +141,49 @@ test-runner:
 mutants-mula:
 	$(PY) scripts/run_mula_mutants.py
 
-test-model test-rtl:
-	@echo "PLATFORM=$(PLATFORM) is not implemented yet (Phase 2)"; exit 1
+test-model: $(MODEL_BIN)
+	$(PY) $(RUNNER) --platform model --image $< --timeout 120 \
+	    --junit $(MODEL_DIR)/junit.xml --log $(MODEL_DIR)/console.log
+
+test-rtl: $(RTL_BIN)
+	$(PY) $(RUNNER) --platform rtl --image $< --timeout 300 \
+	    --junit $(RTL_DIR)/junit.xml --log $(RTL_DIR)/console.log
+
+# ---- host builds ---------------------------------------------------------------
+$(PRAT_A): pratibimba/pratibimba.c pratibimba/pratibimba.h vahini/include/vahini_regs.h
+	@mkdir -p $(PRAT_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $(PRAT_DIR)/pratibimba.o
+	ar rcs $@ $(PRAT_DIR)/pratibimba.o
+
+$(PRAT_SO): pratibimba/pratibimba.c pratibimba/pratibimba.h vahini/include/vahini_regs.h
+	@mkdir -p $(PRAT_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -fPIC -shared $< -o $@
+
+pratibimba: $(PRAT_A) $(PRAT_SO)
+
+$(MODEL_DIR)/obj/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -c $< -o $@
+
+$(MODEL_BIN): $(MODEL_OBJS) $(PRAT_A)
+	$(HOST_CC) $(MODEL_OBJS) $(PRAT_A) -o $@
+
+$(RTL_DIR)/c/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -c $< -o $@
+
+# Test objects are passed to the linker as objects, not an archive: nothing
+# references a test by name, so an archive member would be dropped and its
+# TEST() registration with it.
+$(RTL_BIN): $(RTL_SRCS) $(HARNESS) $(HARNESS_H) $(RTL_COBJS) setu/include/setu.h
+	verilator --cc --exe --build -j 0 --top-module vahini --trace \
+	    -Mdir $(RTL_DIR)/obj -o nikasha_rtl \
+	    -CFLAGS "-std=c++17 -O2 -I$(CURDIR)/setu/include" \
+	    -LDFLAGS "$(abspath $(RTL_COBJS))" \
+	    $(RTL_SRCS) $(abspath $(HARNESS)) > $(RTL_DIR)/verilator_build.log 2>&1 \
+	    || { tail -30 $(RTL_DIR)/verilator_build.log; exit 1; }
+
+-include $(MODEL_OBJS:.o=.d) $(RTL_COBJS:.o=.d)
 
 $(QEMU_ELF): $(QEMU_OBJS) mula/link.ld
 	$(RV_CC) $(RV_LDFLAGS) -Wl,-Map=$(QEMU_DIR)/nikasha.map $(QEMU_OBJS) -lgcc -o $@
