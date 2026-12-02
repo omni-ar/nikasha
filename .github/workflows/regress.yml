@@ -1,0 +1,40 @@
+name: full-regression
+
+# The full 200-seed Sakshi regression with the coverage plan required to
+# close, nightly and on demand. Every push runs the 24-seed subset in ci.yml.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  regress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apt
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file gcc-riscv64-unknown-elf qemu-system-misc \
+            verilator iverilog python3-venv shellcheck
+
+      - name: Python venv
+        run: make venv
+
+      - name: Check environment
+        run: make check-env
+
+      - name: Sakshi regression (200 seeds, coverage must close)
+        run: make regress
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regress
+          path: build/sakshi/regress.md
+          if-no-files-found: ignore
