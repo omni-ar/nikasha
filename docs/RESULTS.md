@@ -131,3 +131,63 @@ make lint
 ### A bug found in review, and the tests that catch it
 
 While writing Pratibimba, I found that the RTL checked START's parameters against the stored MODE bit, not the MODE bit in the same CTRL write ([DESIGN.md](DESIGN.md) D17). It was fixed before the first RTL run. Reintroducing it on purpose makes 5 directed tests fail on `rtl`: both chain tests, `dma_error_4_misaligned_descriptor_pointer`, `dma_error_bad_descriptor_fields` and `dma_error_3_bus_error_on_descriptor_fetch`.
+
+## Phase 3: Sakshi constrained-random regression, coverage, RTL mutants
+
+Commit `2e0ab44`, clean working tree, 2026-12-02. Simulator: Icarus Verilog 12.0 with cocotb 2.1.0 and cocotb-coverage 2.0. Scoreboard: Pratibimba via ctypes.
+
+### Full regression
+
+```
+make regress        # 200 seeds x 20 operations, coverage plan must close
+```
+
+| Metric | Value |
+|---|---|
+| Seeds | 200 (1–200) |
+| Operations | 4000 (20 per seed) |
+| Seeds passing | 200 / 200 |
+| Scoreboard mismatches / protocol violations | 0 / 0 |
+| Simulated cycles | 9,524,487 |
+| Wall time | 1188.8 s with 16 shards, while the machine was also building Ibex (Phase 4 probing). An earlier run of the same RTL and testbench without that load took 260.2 s with 12 shards and produced the identical cycle count, 9,524,487. |
+
+The identical cycle count across the two runs (different shard counts) shows the regression is deterministic. Single-seed reproduction was also checked: seed 7 = 42,400 cycles in the sharded run and alone (`make sakshi SEED=7`).
+
+### Functional coverage ([COVERAGE_PLAN.md](COVERAGE_PLAN.md))
+
+**25 / 25 bins (100%).** Hits per bin:
+
+| Coverpoint | Bins hit | Hits per bin |
+|---|---|---|
+| `len` (per started segment) | 4/4 | 4: 1683 · 8–64: 1775 · 65–1024: 1820 · >1024: 1853 |
+| `chain_len` (completed chains) | 3/3 | 1: 519 · 2–3: 488 · 4–8: 453 |
+| `err_code` | 5/5 | 1: 188 · 2: 184 · 3: 396 · 4: 96 · 5: 410 |
+| `irq_en × outcome` | 4/4 | (0, done): 1418 · (0, error): 638 · (1, done): 1308 · (1, error): 636 |
+| `abort_timing` | 3/3 | early: 160 · middle: 125 · late: 125 |
+| `backpressure` (measured) | 3/3 | none: 1246 · light: 1268 · heavy: 1175 |
+| `overlap` (per started segment) | 2/2 | yes: 799 · no: 6332 |
+| `start_while_busy` | 1/1 | issued: 73 |
+
+### RTL mutants ([vahini/mutants.md](../vahini/mutants.md))
+
+```
+make mutants-rtl    # Sakshi seeds 1-200 stopping at the first failure, plus the 25 directed rtl tests
+```
+
+| # | Mutant | Planted bug | Sakshi: first failing seed | Failed check | Directed rtl tests that fail |
+|---|---|---|---|---|---|
+| 1 | `LEN_OFF_BY_ONE` | copies one word too many | seed 1, op 2 | BYTES_DONE rtl=8 model=4 | 9/25 |
+| 2 | `DONE_NO_W1C` | DONE not cleared on W1C | seed 1, op 19 | after W1C 0x2: STATUS rtl=0x2 model=0x0 | 2/25: `dma_chain_3_descriptors_irq_only_on_last`, `dma_irq_level_follows_enable_and_w1c` |
+| 3 | `DESC_LAST_IGNORED` | LAST bit ignored | seed 1, op 8 | STATUS rtl=0x16 model=0x2 | 2/25: both chain tests |
+| 4 | `IRQ_WITHOUT_EN` | IRQ ignores IRQ_EN | seed 1, op 0 | IRQ rtl=1 model=0 | 1/25: `dma_irq_level_follows_enable_and_w1c` |
+| 5 | `ABORT_NO_BYTES` | abort zeroes BYTES_DONE | seed 1, op 0 | memory differs in 12 bytes (model stopped at the RTL's claimed 0 bytes) | 1/25: `dma_abort_mid_transfer_reports_progress` |
+| 6 | `NO_ERR_LEN` | error code 2 never raised | seed 1, op 12 | timeout: still BUSY after 20870 cycles | 3/25 |
+| 7 | `LANE_LOST_UNDER_BACKPRESSURE` | byte lane 3 dropped after a stalled read | seed 1, op 0 | memory differs in 3 bytes | run stopped: harness protocol check (`mem_be` must be `1111`) |
+
+**7 / 7 caught by Sakshi.** Wall time 205.7 s.
+
+**Mutant 2 first survived.** Before commit `ae983c6`, `DONE_NO_W1C` survived all 200 seeds: START clears DONE on its own (spec C3), so the random regression never needed to W1C-clear it. The testbench was fixed (random STATUS W1C checks); the mutant list was not touched. See [BUGS_FOUND.md](BUGS_FOUND.md).
+
+### CI
+
+On every push: the same flow plus `make regress-ci` (24 seeds) and `make mutants-rtl`. On GitHub's `ubuntu-24.04` runner (4 cores) these took 27 s and 44 s; the whole job took about 2.5 minutes (run for commit `2e0ab44`). The full 200-seed regression runs nightly and on demand (`.github/workflows/regress.yml`).
