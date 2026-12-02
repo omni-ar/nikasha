@@ -2,7 +2,7 @@
 
 A touchstone (Sanskrit *nikaṣa*) tests gold by the streak it leaves, and the same stone tests every piece. Nikasha runs the same C test source on several platforms: a C reference model, an RTL simulation, and bare-metal RISC-V. It fails if any of them disagree. It is a small version of the "write once, run on every pre-silicon platform" test infrastructure that SoC teams build.
 
-> **Status: Phases 0–2 done.** The same 25 DMA tests pass on the C model and on the Verilator RTL; 27 bare-metal tests pass on QEMU. Phase 3 (constrained-random testbench, coverage, RTL mutants) is next. This README only claims what the repository actually does.
+> **Status: Phases 0–3 done.** The same 25 DMA tests pass on the C model and on the Verilator RTL; 27 bare-metal tests pass on QEMU; a 200-seed constrained-random regression passes with 25/25 coverage bins, and all 7 planted RTL bugs are caught. Phase 4 (the same tests as firmware on an Ibex RTL core) is a stretch goal. This README only claims what the repository actually does.
 
 ## The problem it models
 
@@ -35,7 +35,7 @@ Nikasha does this at small scale with three platforms: `qemu` (bare-metal RV32),
 | **Setu** (*setu*, bridge) | the bridge | Platform abstraction layer (HAL): the only API tests are allowed to use | qemu, model, rtl backends |
 | **Vahini** (*vāhinī*, that which carries) | the carrier | The DMA engine RTL (Verilog-2005, APB3 slave, request/grant master) | done |
 | **Pratibimba** (*pratibimba*, reflection) | the reflection | The C reference model of Vahini (golden model) | done |
-| **Sakshi** (*sākṣī*, witness) | the witness | cocotb testbench: drivers, monitors, scoreboard, coverage | Phase 3 |
+| **Sakshi** (*sākṣī*, witness) | the witness | cocotb testbench: drivers, monitors, scoreboard, coverage | done |
 | **Pariksha** (*parīkṣā*, examination) | the examination | Test framework and runner: registration, assertions, result reporting | done |
 
 ## Capability matrix
@@ -61,6 +61,8 @@ The bare-metal platform tests (`tests/platform/`) use RISC-V instructions direct
 
 **DMA (Phase 2):** 25 directed tests, written once, cover reset values, single transfers of 4/64/4096 bytes, both overlap directions, descriptor chains (IRQ on the last descriptor only, and mid-chain), every error code including bus errors on read, write and descriptor fetch, IRQ level and W1C, abort with progress checked against memory, START while busy, and back-to-back transfers. On `rtl` they pass across 3 back-pressure levels × 5 seeds, with a memory-protocol checker active on every cycle.
 
+**Constrained random (Phase 3):** Sakshi (cocotb on Icarus) runs random operations: lengths by bucket, overlap, 1–8 descriptor chains, IRQ_EN, abort timing, illegal programming, bus-error injection, START while busy, and three back-pressure levels from a seeded memory responder. After every operation, the scoreboard compares the whole memory window, STATUS, BYTES_DONE, CTRL and IRQ against Pratibimba, loaded through ctypes (the same C model, not a Python copy). A monitor checks the memory protocol on every cycle. Coverage follows a plan written before the testbench. Seven planted RTL bugs (`vahini/mutants.md`) must each be caught; one first survived and exposed a testbench gap, which was fixed.
+
 **The runner** passes a run only if the declared test count, per-test results, summary line and exit code all agree. Hangs, crashes and partial runs fail.
 
 ## Results
@@ -73,6 +75,10 @@ All numbers, with commands and commits: [docs/RESULTS.md](docs/RESULTS.md).
 | Directed DMA tests, model | 25 / 25 pass |
 | Directed DMA tests, rtl | 25 / 25 pass (15 back-pressure × seed combinations) |
 | Mula planted bugs caught | 12 / 12 |
+| Constrained-random regression | 200 / 200 seeds, 4000 operations, 9,524,487 cycles |
+| Functional coverage | 25 / 25 bins (100%) |
+| RTL planted bugs caught | 7 / 7 |
+| Genuine RTL/model bugs found by the testbench | 0 (one RTL bug was found in code review; see `docs/BUGS_FOUND.md`) |
 | `verilator -Wall` on Vahini | clean |
 
 ## What's not covered
@@ -82,7 +88,7 @@ All numbers, with commands and commits: [docs/RESULTS.md](docs/RESULTS.md).
 - **Vahini v1 is word-aligned only**, one request outstanding, no bursts.
 - **QEMU is not hardware.** Its misaligned-access behaviour, for one, differs from what the spec's cause table suggests ([docs/DESIGN.md](docs/DESIGN.md) D8).
 - **The RTL is not tested as firmware on a CPU yet.** That's Phase 4 (Ibex), a stretch goal.
-- **Constrained-random testing, functional coverage and RTL mutants** come in Phase 3.
+- **cocotb runs on Icarus**, not Verilator: cocotb 2.1 doesn't build against the pinned Verilator 5.020 (`docs/ENVIRONMENT.md`).
 
 ## Running it
 
@@ -98,6 +104,9 @@ make test PLATFORM=rtl     # the same 25 tests on the Vahini RTL
 NIKASHA_BP=heavy NIKASHA_SEED=7 make test PLATFORM=rtl   # other back-pressure / seed
 make test-negative         # a planted failure must turn the run red
 make mutants-mula          # planted bugs in Mula must each be caught
+make regress               # Sakshi: 200 seeds, coverage plan must close
+make sakshi SEED=17        # reproduce one seed exactly
+make mutants-rtl           # the 7 planted RTL bugs must each be caught
 ```
 
 ## Repository map
@@ -108,10 +117,11 @@ setu/        include/setu.h (HAL + capabilities); qemu/, model/ backends
 harness/     verilator/: Setu rtl backend, APB driver, memory model with protocol checks
 vahini/      rtl/vahini.v (engine FSM), rtl/vahini_apb.v (registers), include/vahini_regs.h
 pratibimba/  C reference model (static library for `model`, shared library for cocotb)
+sakshi/      cocotb testbench: drivers/ (APB, memory responder), monitors/, scoreboard, coverage, stimulus
 pariksha/    TEST/CHECK framework; runner/ (Python host runner + unit tests)
 tests/       platform/ (trap, timer, plic, mmu, uart), dma/ (directed DMA tests), pariksha/
-scripts/     check-env.sh, run_mula_mutants.py
-docs/        VAHINI_SPEC, DESIGN, RESULTS, ENVIRONMENT, INTERVIEW_NOTES
+scripts/     check-env.sh, run-regression.sh, run-mutants.sh, run_mula_mutants.py, run_rtl_mutants.py
+docs/        VAHINI_SPEC, COVERAGE_PLAN, DESIGN, RESULTS, BUGS_FOUND, ENVIRONMENT, INTERVIEW_NOTES
 ```
 
 ## License
