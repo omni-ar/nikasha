@@ -50,7 +50,7 @@ PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './bui
 RTL_SRCS := $(wildcard vahini/rtl/*.v)
 
 .PHONY: help venv check-env lint test test-qemu test-model test-rtl test-negative \
-        test-runner clean
+        test-runner mutants-mula clean
 
 help:
 	@echo "Nikasha targets:"
@@ -60,6 +60,7 @@ help:
 	@echo "  make test PLATFORM=qemu      run tests on a platform ($(PLATFORMS))"
 	@echo "  make test-negative           negative control: a planted failure must turn the run red"
 	@echo "  make test-runner             unit tests for the host runner"
+	@echo "  make mutants-mula            planted bugs in Mula must each fail the qemu tests"
 	@echo "  make clean                   remove build/"
 
 # ---- Python venv -------------------------------------------------------------
@@ -94,8 +95,10 @@ test:
 	 *) echo "unknown PLATFORM=$(PLATFORM); choose one of: $(PLATFORMS)"; exit 2;; esac
 	@$(MAKE) --no-print-directory test-$(PLATFORM)
 
+QEMU_TIMEOUT ?= 60
+
 test-qemu: $(QEMU_ELF)
-	$(PY) $(RUNNER) --platform qemu --image $< --timeout 60 \
+	$(PY) $(RUNNER) --platform qemu --image $< --timeout $(QEMU_TIMEOUT) \
 	    --junit $(QEMU_DIR)/junit.xml --log $(QEMU_DIR)/console.log
 
 # The negative-control image must fail, and only because of the planted test.
@@ -106,6 +109,10 @@ test-negative:
 
 test-runner:
 	$(PY) -m pytest -q pariksha/runner
+
+# Planted bugs in Mula: every one must make `make test PLATFORM=qemu` fail.
+mutants-mula:
+	$(PY) scripts/run_mula_mutants.py
 
 test-model test-rtl:
 	@echo "PLATFORM=$(PLATFORM) is not implemented yet (Phase 2)"; exit 1
