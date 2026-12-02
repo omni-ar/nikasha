@@ -191,3 +191,47 @@ make mutants-rtl    # Sakshi seeds 1-200 stopping at the first failure, plus the
 ### CI
 
 On every push: the same flow plus `make regress-ci` (24 seeds) and `make mutants-rtl`. On GitHub's `ubuntu-24.04` runner (4 cores) these took 27 s and 44 s; the whole job took about 2.5 minutes (run for commit `2e0ab44`). The full 200-seed regression runs nightly and on demand (`.github/workflows/regress.yml`).
+
+## Phase 4: the same tests as firmware on the Ibex RTL core
+
+Commit `7bdfb73`, clean working tree, 2026-12-02. Ibex: `third_party/ibex` at `a99f3d294090e3b975d66d7a1c4c0e9b13c754e8`, simulated with Verilator 5.020 together with the Vahini RTL.
+
+```
+make clean
+make test PLATFORM=ibex
+make test-ibex-negative
+```
+
+| Metric | Value |
+|---|---|
+| Tests in the image | 52 (the 27 platform tests + the 25 DMA tests, same sources as on QEMU/model/rtl) |
+| Pass / fail / skip | **33 / 0 / 19** |
+| Passing | all 25 DMA tests, 8 of 9 trap tests |
+| Simulated cycles | 926,442 |
+| Wall time (clean: Ibex file list, Verilator build, firmware, run) | 20.4 s |
+| Firmware size | text 33456 B, data 16 B, bss 36896 B |
+| Negative control (`make test-ibex-negative`) | pass=33 fail=1 skip=19; exit code 1; the runner accepts only because `negative_control` is the sole failure |
+
+Skip reasons, as printed by the run:
+
+| Count | Reason |
+|---|---|
+| 6 | `missing CAP_MMU` (Ibex has no S-mode or MMU) |
+| 6 | `missing CAP_TIMER_IRQ` (no CLINT in this system) |
+| 3 | `missing CAP_UART` |
+| 3 | `missing CAP_UART,CAP_UART_RX,CAP_PLIC` |
+| 1 | `no A extension in this build` (misaligned AMO test; Ibex is RV32IMC) |
+
+## All platforms at the final commit
+
+Commit `7bdfb73`, clean build of each platform. Vahini, Pratibimba, Sakshi, the Verilator harness and `tests/dma/` are unchanged since commit `2e0ab44` (`git diff 2e0ab44 7bdfb73` on those paths is empty), so the Phase 3 regression and RTL mutant results above apply to the final code.
+
+| Command | Pass | Fail | Skip | Wall | Cycles |
+|---|---|---|---|---|---|
+| `make test PLATFORM=qemu` | 27 | 0 | 25 | 4.4 s | |
+| `make test-negative` | 27 | 1 (planted) | 25 | 4.3 s | |
+| `make test PLATFORM=model` | 25 | 0 | 0 | 2.8 s | |
+| `make test PLATFORM=rtl` | 25 | 0 | 0 | 13.4 s | 23,100 |
+| `make test PLATFORM=ibex` | 33 | 0 | 19 | 20.4 s | 926,442 |
+| `make test-ibex-negative` | 33 | 1 (planted) | 19 | 6.4 s | 930,786 |
+| `make mutants-mula` | 12/12 mutants killed | | | 137 s | |
