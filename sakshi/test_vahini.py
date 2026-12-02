@@ -112,6 +112,25 @@ class Bench:
         await RisingEdge(self.clk)
         return RtlResult(status, bytes_done, ctrl, irq, resp.read_bytes(MEM_BASE, MEM_SIZE)), ""
 
+    async def w1c_check(self, mask: int) -> list[str]:
+        """Write STATUS with a W1C mask on both RTL and model; compare the
+        resulting STATUS and IRQ. Added because the DONE_NO_W1C mutant
+        survived: START clears DONE by itself, so the regression never
+        needed a W1C until this step existed."""
+        await self.apb.write(STATUS, mask)
+        status = await self.apb.read(STATUS)
+        await ReadOnly()
+        irq = bool(int(self.dut.irq.value))
+        await RisingEdge(self.clk)
+        self.model.write(STATUS, mask)
+        exp_status, exp_irq = self.model.read(STATUS), self.model.irq
+        problems = []
+        if status != exp_status:
+            problems.append(f"after W1C {mask:#x}: STATUS rtl={status:#x} model={exp_status:#x}")
+        if irq != exp_irq:
+            problems.append(f"after W1C {mask:#x}: IRQ rtl={int(irq)} model={int(exp_irq)}")
+        return problems
+
 
 def sample_coverage(op: Op, rtl: RtlResult, mon: MemMonitor) -> None:
     err = bool(rtl.status & ST_ERR)
@@ -166,6 +185,13 @@ async def random_regression(dut):
             rtl, why = await bench.run_op(op, op_seed)
             problems = [why] if rtl is None else model_expected(bench.model, op, rtl)
             problems += bench.mon.violations
+            if not problems and rng.random() < 0.5:
+                # Acknowledge DONE and/or ERR, sometimes with junk in the
+                # other bit positions, which must be ignored.
+                mask = rng.choice([ST_DONE, ST_ERR, ST_DONE | ST_ERR])
+                if rng.random() < 0.3:
+                    mask |= rng.getrandbits(32) & ~(ST_DONE | ST_ERR)
+                problems += await bench.w1c_check(mask)
             if problems:
                 verdict = "FAIL"
                 emit(f"SAKSHI SEED {seed} FAIL op={k} {op.describe()}")
