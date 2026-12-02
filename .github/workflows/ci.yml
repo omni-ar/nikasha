@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    # Same Ubuntu release as the dev machine (WSL2 Ubuntu 24.04), so apt
+    # gives the same pinned versions that scripts/check-env.sh expects.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (same packages as docs/ENVIRONMENT.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file gcc-riscv64-unknown-elf qemu-system-misc \
+            verilator iverilog python3-venv shellcheck
+
+      - name: Python venv
+        run: make venv
+
+      - name: Check environment
+        run: make check-env
+
+      - name: Lint
+        run: make lint
+
+      - name: Test (qemu)
+        run: make test PLATFORM=qemu
