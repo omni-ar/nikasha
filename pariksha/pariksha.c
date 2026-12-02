@@ -26,8 +26,13 @@ static struct {
     const char *skip_reason;
 } cur;
 
+/* Only the first failure of a test is kept: a CHECK inside a helper
+ * returns from the helper, not the test, and later failures are usually
+ * consequences of the first one. */
 void pariksha_fail(const char *file, int line, const char *expr)
 {
+    if (cur.failed)
+        return;
     cur.failed = true;
     cur.file = file;
     cur.line = line;
@@ -38,6 +43,8 @@ void pariksha_fail(const char *file, int line, const char *expr)
 void pariksha_fail_eq(const char *file, int line, const char *ea, const char *eb,
                       uint64_t a, uint64_t b)
 {
+    if (cur.failed)
+        return;
     cur.failed = true;
     cur.file = file;
     cur.line = line;
