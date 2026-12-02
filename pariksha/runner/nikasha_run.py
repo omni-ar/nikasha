@@ -108,13 +108,13 @@ def verdict(rep: Report, exit_code: int | None, timed_out: bool,
     return problems
 
 
-def platform_command(platform: str, image: str) -> list[str]:
+def platform_command(platform: str, image: str, extra: list[str] | None = None) -> list[str]:
     if platform == "qemu":
         # -bios none: our code is first to run, in M-mode, at 0x8000_0000.
         return ["qemu-system-riscv32", "-machine", "virt", "-nographic",
-                "-bios", "none", "-kernel", image]
-    # Host platforms (model, rtl) are ordinary executables.
-    return [image]
+                "-bios", "none", "-kernel", image] + (extra or [])
+    # Host platforms (model, rtl, ibex) are ordinary executables.
+    return [image] + (extra or [])
 
 
 def run(cmd: list[str], timeout_s: float, log) -> tuple[list[str], int | None, bool]:
@@ -201,11 +201,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", help="write the console log here")
     ap.add_argument("--expect-fail", metavar="TEST",
                     help="negative control: pass only if TEST is the sole failure")
+    ap.add_argument("--arg", action="append", default=[],
+                    help="extra argument for the platform command (repeatable)")
     args = ap.parse_args(argv)
 
     log = open(args.log, "w", encoding="utf-8") if args.log else None
     try:
-        lines, code, timed_out = run(platform_command(args.platform, args.image),
+        lines, code, timed_out = run(platform_command(args.platform, args.image, args.arg),
                                      args.timeout, log)
     finally:
         if log:
