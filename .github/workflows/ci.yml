@@ -9,16 +9,18 @@ jobs:
     # Same Ubuntu release as the dev machine (WSL2 Ubuntu 24.04), so apt
     # gives the same pinned versions that scripts/check-env.sh expects.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain (same packages as docs/ENVIRONMENT.md)
+      # Split in two so the step timings show where the time goes.
+      - name: apt update
         run: |
-          # The man-db trigger re-indexes every man page after each install;
-          # on the first run it took most of a 12-minute apt step.
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
+
+      - name: apt install (same packages as docs/ENVIRONMENT.md)
+        run: |
           sudo apt-get install -y --no-install-recommends \
             build-essential file gcc-riscv64-unknown-elf qemu-system-misc \
             verilator iverilog python3-venv shellcheck
@@ -29,7 +31,7 @@ jobs:
       - name: Check environment
         run: make check-env
 
-      - name: Lint
+      - name: Lint (shell, Python, verilator -Wall)
         run: make lint
 
       - name: Runner unit tests
@@ -40,6 +42,15 @@ jobs:
 
       - name: Negative control (a planted failure must turn the run red)
         run: make test-negative
+
+      - name: Test (model)
+        run: make test PLATFORM=model
+
+      - name: Test (rtl, light back-pressure, seed 1)
+        run: make test PLATFORM=rtl
+
+      - name: Test (rtl, heavy back-pressure, seed 2)
+        run: NIKASHA_BP=heavy NIKASHA_SEED=2 make test PLATFORM=rtl
 
       - name: Upload JUnit results
         if: always()
