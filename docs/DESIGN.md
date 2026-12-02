@@ -24,7 +24,7 @@ Each entry gives the decision, the reason, and what would change it. Entries are
 
 **Why:** the exit code is the one channel every later result passes through. Proving it first, with both a passing and a deliberately failing build, means a broken channel is found on day one. Without the failing build, a harness that always reported success would look exactly like a working one. A hung guest is killed by `timeout` and counted as a failure (exit 124).
 
-**Temporary:** replaced by Mula's `start.S` and Pariksha's runner in Phase 1.
+**Temporary:** replaced by Mula's `start.S` and Pariksha's runner in Phase 1 (commit `6c2c5c9`). The same finisher is now Mula's `mula_exit()`, and the negative control lives on as `make test-negative`.
 
 ## D4. Exact version pins, checked by script
 
@@ -37,3 +37,59 @@ Each entry gives the decision, the reason, and what would change it. Entries are
 **Observed:** in the environment check, a failing cocotb test (`TESTS=1 PASS=0 FAIL=1`) run through `cocotb_tools.runner` still exited with status 0.
 
 **Decision:** Sakshi's regression scripts (Phase 3) will read the results file, not the process exit code, to decide pass or fail. A negative control will prove they do.
+
+## D6. Tests register themselves in a linker section of pointers
+
+**Decision:** `TEST(name, caps)` defines a descriptor and puts a *pointer* to it in the `pariksha_tests` section. The runner walks the section from `__start_pariksha_tests` to `__stop_pariksha_tests`.
+
+**Why:** adding a test never means editing a central list, and only a test that is linked in can appear in the results. Pointers rather than structs: every entry is then exactly one pointer wide, so the section is a gap-free array. Compilers may over-align larger static objects (x86-64 GCC does this for some aggregates), which would leave holes in an array of structs. The section name is a valid C identifier, so on hosted builds GNU ld generates the start/stop symbols itself. `mula/link.ld` defines them explicitly.
+
+## D7. Capabilities: console is required, not a capability
+
+**Decision:** the capability bits are `CAP_UART`, `CAP_UART_RX`, `CAP_TRAPS`, `CAP_TIMER_IRQ`, `CAP_PLIC`, `CAP_MMU` and `CAP_DMA`. An early draft had `CAP_CONSOLE`; it was replaced by `CAP_UART` (an NS16550A is present).
+
+**Why:** every platform must print results, so "has a console" can never be false and makes a useless bit. What the UART register tests actually need is a 16550 specifically. The Phase 4 Ibex system, for example, has a console but no 16550.
+
+## D8. QEMU 8.2.2 misaligned-access behaviour
+
+**Observed** (probe before writing the tests): plain misaligned `lw`/`sw` **do not trap** on QEMU 8.2.2. They complete with correct little-endian data, which the spec permits. A misaligned `amoadd.w` **does** trap, with `mtval` = the address, but reports **cause 4** (load address misaligned). The privileged spec's cause table lists AMOs under cause 6 (store/AMO address misaligned).
+
+**Decision:** `trap_misaligned_load_store_handled_by_platform` checks the data and that no trap occurred. `trap_misaligned_amo` checks the trap, `mepc`, `mtval`, and that memory was not modified, and accepts cause 4 or 6. The discrepancy is recorded here and not hidden.
+
+## D9. Trap entry details
+
+- **Direct-mode `mtvec`**, with one entry that decodes `mcause`. Interrupts are distinguished from exceptions by bit 31. Code 11 means "ecall from M" as an exception and "machine external interrupt" as an interrupt.
+- **Resume address:** for exceptions, `mepc` points at the faulting instruction, so the handler advances it by the instruction's length. The length is read from the instruction's low two bits (`11` = 32-bit, otherwise compressed 16-bit). A fixed `+4` would land mid-instruction after a compressed instruction; the `insn_len_always_4` mutant proves this matters.
+- **`mstatus` is written back on exit**, so the handler can change MPP. That is how an ecall from S-mode returns to M-mode.
+- **S-mode round trip** (`mula_run_in_smode`): this is setjmp/longjmp across a privilege change. The M-mode callee-saved registers are saved, `mret` goes to S-mode, and S-mode ecalls back with `a7 = "MULA"`. The M handler then redirects `mepc` to a restore stub with MPP = M.
+- **PMP:** one NAPOT entry covering all memory with RWX. Without any PMP entry, S-mode can access nothing.
+
+## D10. Trap entry poisons caller-saved registers
+
+**Found by a planted bug:** the first version of `trap_preserves_registers` passed even when the trap exit skipped restoring `t3`. The C handler simply never used `t3`, so the original value was still there.
+
+**Decision:** after saving the frame, the entry writes junk (`0xBAD0BAD0`) into `ra`, `t0`–`t6` and `a1`–`a7` before calling C. A missing restore now always returns junk to the interrupted code. The test was widened to check `a1`–`a7` too. Cost: 15 instructions per trap.
+
+## D11. Sv32 setup choices
+
+- **Page faults are delegated to S-mode** (`medeleg` bits 13 and 15 only), so the S-mode handler sees `scause`, `stval` and `sepc`, as an OS kernel would. Instruction page faults and everything else still go to M-mode, where they are fatal unless a test expects them.
+- **A and D bits are preset** in every leaf PTE. The spec lets hardware either set them or fault when they are clear, so presetting makes the tables portable.
+- **A software page walker** (`sv32_walk`) follows the same steps as the hardware. `mmu_software_walk_matches_hardware` compares the two over a list of addresses: a small model-vs-implementation check of the same shape as Phase 2.
+
+## D12. Runner verdict needs every signal to agree
+
+**Decision:** a run passes only if all of these hold: there is a BEGIN line, the number of results equals the declared test count, the SUMMARY matches the per-test results, no test failed, there was no FATAL line or timeout, test names are unique, and the exit code is 0. Exit code 0 together with a failure is reported as inconsistent.
+
+**Why:** each signal alone can lie. A crash after half the tests leaves no FAIL lines. A guest that never reaches the finisher looks like a hang. A bug in the exit path could exit 0 after a failure.
+
+**HOST_SEND:** a test that needs console input prints `PARIKSHA HOST_SEND <text>`, and the runner writes `<text>` to QEMU's stdin. This keeps the UART RX tests deterministic: input arrives only when the test is ready for it.
+
+## D13. `pk_printf` has no `format(printf)` attribute
+
+`uint32_t` is `unsigned long` on riscv-elf but `unsigned int` on x86-64 Linux. A `%x` that is correct on one target warns on the other, and `-Werror` makes that a build failure. 32-bit values are passed as `%x`/`%u` (32 bits wide on every target here) and 64-bit values with `%llx`.
+
+## D14. mtimecmp update glitch test
+
+**Found by a planted bug:** removing the guard write from `clint_set_mtimecmp` survived the original timer tests. No test created the case where a half-updated 64-bit compare value is in the past.
+
+**Decision:** `timer_mtimecmp_update_never_glitches` performs two updates chosen so that a naive write order exposes a past value: (H+1):0 → H:soon, then H:soon → (H+1):0x10. It requires that no interrupt fires. It kills both naive orders (`mtimecmp_no_guard`, `mtimecmp_low_then_high`). QEMU delivers the interrupt between the two MMIO stores, so the test works without special QEMU options. (I expected otherwise and checked before relying on it.)
