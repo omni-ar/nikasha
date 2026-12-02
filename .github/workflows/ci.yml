@@ -54,6 +54,24 @@ jobs:
       - name: Test (rtl, heavy back-pressure, seed 2)
         run: NIKASHA_BP=heavy NIKASHA_SEED=2 make test PLATFORM=rtl
 
+      # The full 200-seed regression (make regress) runs locally; CI runs a
+      # smaller seed set on every push to stay well under 10 minutes.
+      - name: Sakshi constrained-random regression (24 seeds)
+        run: make regress-ci
+
+      - name: RTL mutants (each of the 7 planted bugs must be caught)
+        run: make mutants-rtl
+
+      - name: Upload Sakshi reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sakshi
+          path: |
+            build/sakshi/*.md
+            build/rtl-mutants.md
+          if-no-files-found: ignore
+
       - name: Upload JUnit results
         if: always()
         uses: actions/upload-artifact@v4
