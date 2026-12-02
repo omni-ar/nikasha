@@ -6,7 +6,7 @@ SHELL         := /bin/bash
 .DEFAULT_GOAL := help
 
 PLATFORM ?= qemu
-PLATFORMS := qemu model rtl
+PLATFORMS := qemu model rtl ibex
 BUILD    := build
 VENV     := .venv
 PY       := $(VENV)/bin/python
@@ -44,7 +44,7 @@ TESTS_DMA := $(sort $(wildcard tests/dma/*.c))
 TESTS_QEMU := $(sort $(wildcard tests/platform/*.c)) $(TESTS_DMA) \
               $(if $(NEGATIVE_CONTROL),tests/pariksha/negative_control.c)
 
-QEMU_SRCS := $(MULA_SRCS) $(SETU_QEMU_SRCS) $(PARIKSHA_SRCS) $(TESTS_QEMU)
+QEMU_SRCS := $(MULA_SRCS) mula/board_virt.c $(SETU_QEMU_SRCS) $(PARIKSHA_SRCS) $(TESTS_QEMU)
 QEMU_OBJS := $(patsubst %,$(QEMU_DIR)/obj/%.o,$(QEMU_SRCS))
 
 # ---- host platforms: model and rtl -------------------------------------------
@@ -74,13 +74,31 @@ RTL_COBJS  := $(patsubst %,$(RTL_DIR)/c/%.o,$(RTL_CSRCS))
 HARNESS    := harness/verilator/setu_rtl.cpp
 HARNESS_H  := harness/verilator/mem_model.h
 
+# ---- ibex: the same tests as firmware on the lowRISC Ibex RTL core (Phase 4) ---
+# Ibex is RV32IMC (no A extension) without PMP, and only has vectored mtvec.
+IBEX_DIR    := $(BUILD)/ibex
+# Firmware goes in its own directory so NEGATIVE_CONTROL=1 can build a second
+# image; the simulator itself is shared.
+IBEX_FWDIR  := $(BUILD)/ibex$(if $(NEGATIVE_CONTROL),-negative)/fw
+IBEX_ARCH   := -march=rv32imc_zicsr -mabi=ilp32
+IBEX_CFLAGS := $(IBEX_ARCH) -mcmodel=medany -ffreestanding -std=gnu11 -O2 -g                -Wall -Wextra -Werror -Imula/include -Isetu/include -Ipariksha -Ivahini/include                -DMULA_BOARD_IBEX -DMULA_NO_PMP -DMULA_MTVEC_VECTORED                $(if $(NEGATIVE_CONTROL),-DPARIKSHA_NEGATIVE_CONTROL)
+IBEX_LDFLAGS := $(IBEX_ARCH) -nostdlib -nostartfiles -T harness/ibex/link_ibex.ld                 -Wl,--no-warn-rwx-segments
+IBEX_FW_SRCS := $(MULA_SRCS) mula/board_ibex.c mula/vectors_ibex.S setu/ibex/setu_ibex.c                 $(PARIKSHA_SRCS) $(sort $(wildcard tests/platform/*.c)) $(TESTS_DMA)                 $(if $(NEGATIVE_CONTROL),tests/pariksha/negative_control.c)
+IBEX_FW_OBJS := $(patsubst %,$(IBEX_FWDIR)/%.o,$(IBEX_FW_SRCS))
+IBEX_ELF    := $(IBEX_FWDIR)/nikasha_ibex.elf
+IBEX_HEX    := $(IBEX_FWDIR)/nikasha_ibex.hex
+IBEX_SIM    := $(IBEX_DIR)/obj/nikasha_ibex_sim
+IBEX_FLIST  := $(IBEX_DIR)/ibex_top.f
+IBEX_TOP    := harness/ibex/rtl/nikasha_ibex_system.sv
+IBEX_MAIN   := harness/ibex/ibex_main.cpp
+
 # ---- sources for lint --------------------------------------------------------
 SH_SRCS  := $(wildcard scripts/*.sh)
-PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './build/*' 2>/dev/null)
+PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './build/*' -not -path './third_party/*' 2>/dev/null)
 RTL_SRCS := $(wildcard vahini/rtl/*.v)
 
 .PHONY: help venv check-env lint test test-qemu test-model test-rtl test-negative \
-        test-runner mutants-mula pratibimba sakshi regress regress-ci mutants-rtl clean
+        test-runner mutants-mula pratibimba sakshi regress regress-ci mutants-rtl test-ibex test-ibex-negative clean
 
 help:
 	@echo "Nikasha targets:"
@@ -95,6 +113,8 @@ help:
 	@echo "  make regress                 200 seeds, coverage plan must close"
 	@echo "  make regress-ci              24 seeds (CI)"
 	@echo "  make mutants-rtl             the 7 planted RTL bugs must each be caught"
+	@echo "  make test PLATFORM=ibex      the same tests as firmware on the Ibex RTL core"
+	@echo "  make test-ibex-negative      negative control on Ibex"
 	@echo "  make clean                   remove build/"
 
 # ---- Python venv -------------------------------------------------------------
@@ -213,6 +233,42 @@ $(RTL_BIN): $(RTL_SRCS) $(HARNESS) $(HARNESS_H) $(RTL_COBJS) setu/include/setu.h
 	    || { tail -30 $(RTL_DIR)/verilator_build.log; exit 1; }
 
 -include $(MODEL_OBJS:.o=.d) $(RTL_COBJS:.o=.d)
+
+# ---- ibex build -----------------------------------------------------------------
+test-ibex: $(IBEX_SIM) $(IBEX_HEX)
+	$(PY) $(RUNNER) --platform ibex --image $(IBEX_SIM) --arg +RAMHEX=$(IBEX_HEX) --timeout 600 	    --junit $(IBEX_DIR)/junit.xml --log $(IBEX_DIR)/console.log
+
+# Negative control on Ibex: the failure must travel firmware -> finisher ->
+# simulator exit code -> runner, exactly as on QEMU.
+test-ibex-negative: $(IBEX_SIM)
+	@$(MAKE) --no-print-directory NEGATIVE_CONTROL=1 $(BUILD)/ibex-negative/fw/nikasha_ibex.hex
+	$(PY) $(RUNNER) --platform ibex --image $(IBEX_SIM) 	    --arg +RAMHEX=$(BUILD)/ibex-negative/fw/nikasha_ibex.hex --timeout 600 	    --expect-fail negative_control --log $(BUILD)/ibex-negative/console.log
+
+# Ibex's file list comes from FuseSoC, run over the pinned submodule.
+$(IBEX_FLIST): third_party/ibex/ibex_top.core scripts/ibex-filelist.sh
+	@mkdir -p $(IBEX_DIR)
+	bash scripts/ibex-filelist.sh $@
+
+$(IBEX_SIM): $(IBEX_FLIST) $(IBEX_TOP) $(IBEX_MAIN) $(RTL_SRCS)
+	verilator --cc --exe --build -j 0 --top-module nikasha_ibex_system --unroll-count 72 -Wno-fatal 	    -Mdir $(IBEX_DIR)/obj -o nikasha_ibex_sim -CFLAGS "-std=c++17 -O2" 	    -f $(IBEX_FLIST) $(IBEX_TOP) $(RTL_SRCS) $(abspath $(IBEX_MAIN)) 	    > $(IBEX_DIR)/verilator_build.log 2>&1 || { tail -30 $(IBEX_DIR)/verilator_build.log; exit 1; }
+
+$(IBEX_FWDIR)/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(RV_CC) $(IBEX_CFLAGS) -MMD -MP -c $< -o $@
+
+$(IBEX_FWDIR)/%.S.o: %.S
+	@mkdir -p $(dir $@)
+	$(RV_CC) $(IBEX_CFLAGS) -MMD -MP -c $< -o $@
+
+$(IBEX_ELF): $(IBEX_FW_OBJS) harness/ibex/link_ibex.ld
+	$(RV_CC) $(IBEX_LDFLAGS) -Wl,-Map=$(IBEX_FWDIR)/nikasha_ibex.map $(IBEX_FW_OBJS) -lgcc -o $@
+	$(RV_OBJDUMP) -d -S $@ > $(IBEX_FWDIR)/nikasha_ibex.lst
+
+$(IBEX_HEX): $(IBEX_ELF) scripts/elf2hex.py
+	$(CROSS)objcopy -O binary $< $(IBEX_FWDIR)/nikasha_ibex.bin
+	$(PY) scripts/elf2hex.py $(IBEX_FWDIR)/nikasha_ibex.bin $@
+
+-include $(IBEX_FW_OBJS:.o=.d)
 
 $(QEMU_ELF): $(QEMU_OBJS) mula/link.ld
 	$(RV_CC) $(RV_LDFLAGS) -Wl,-Map=$(QEMU_DIR)/nikasha.map $(QEMU_OBJS) -lgcc -o $@
