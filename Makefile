@@ -10,33 +10,57 @@ PLATFORMS := qemu model rtl
 BUILD    := build
 VENV     := .venv
 PY       := $(VENV)/bin/python
+RUNNER   := pariksha/runner/nikasha_run.py
 
 # ---- RISC-V cross toolchain --------------------------------------------------
 CROSS    := riscv64-unknown-elf-
 RV_CC    := $(CROSS)gcc
+RV_OBJDUMP := $(CROSS)objdump
 # rv32imac = base integer ISA + multiply/divide + atomics + compressed.
 # zicsr must be named explicitly: newer ISA specs split CSR instructions out
 # of the base ISA, and GCC 12+ follows that. ilp32 = int/long/pointer are 32-bit.
 RV_ARCH  := -march=rv32imac_zicsr -mabi=ilp32
-# Bare metal: no libc and no host startup files; we provide _start ourselves.
-RV_FLAGS := $(RV_ARCH) -nostdlib -nostartfiles -ffreestanding -g -Wall -Wextra -Werror
-# Phase 0 only: no linker script yet, so put .text at the start of QEMU virt RAM.
-SMOKE_LDFLAGS := -Wl,-Ttext=0x80000000 -Wl,-e,_start
+# -ffreestanding: no hosted libc assumptions (GCC still supplies stdint.h etc).
+# -mcmodel=medany: PC-relative addressing, so code at 0x8000_0000 links cleanly.
+RV_CFLAGS := $(RV_ARCH) -mcmodel=medany -ffreestanding -std=gnu11 -O2 -g \
+             -Wall -Wextra -Werror -Imula/include -Isetu/include -Ipariksha
+# --no-warn-rwx-segments: one RAM region holds code and data, so a single
+# RWX segment is expected on bare metal (there is no loader to enforce W^X).
+RV_LDFLAGS := $(RV_ARCH) -nostdlib -nostartfiles -T mula/link.ld -Wl,--no-warn-rwx-segments
+
+# ---- QEMU platform image -----------------------------------------------------
+# NEGATIVE_CONTROL=1 builds a separate image that includes a test designed
+# to fail, proving the whole chain turns a failure into a red run.
+QEMU_DIR := $(BUILD)/qemu$(if $(NEGATIVE_CONTROL),-negative)
+QEMU_ELF := $(QEMU_DIR)/nikasha.elf
+
+MULA_SRCS := mula/start.S mula/trap_entry.S mula/trap.c mula/exit.c mula/libc_min.c \
+             mula/uart_ns16550.c mula/clint.c mula/plic.c mula/mmu_sv32.c
+PARIKSHA_SRCS := pariksha/pariksha.c pariksha/pk_printf.c pariksha/pariksha_main.c
+SETU_QEMU_SRCS := setu/qemu/setu_qemu.c
+TESTS_QEMU := $(sort $(wildcard tests/platform/*.c)) \
+              $(if $(NEGATIVE_CONTROL),tests/pariksha/negative_control.c)
+
+QEMU_SRCS := $(MULA_SRCS) $(SETU_QEMU_SRCS) $(PARIKSHA_SRCS) $(TESTS_QEMU)
+QEMU_OBJS := $(patsubst %,$(QEMU_DIR)/obj/%.o,$(QEMU_SRCS))
 
 # ---- sources for lint --------------------------------------------------------
 SH_SRCS  := $(wildcard scripts/*.sh)
 PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './build/*' 2>/dev/null)
 RTL_SRCS := $(wildcard vahini/rtl/*.v)
 
-.PHONY: help venv check-env lint test test-qemu test-model test-rtl clean
+.PHONY: help venv check-env lint test test-qemu test-model test-rtl test-negative \
+        test-runner clean
 
 help:
 	@echo "Nikasha targets:"
-	@echo "  make venv                 create .venv and install requirements.txt"
-	@echo "  make check-env            verify pinned tool versions"
-	@echo "  make lint                 shell, Python and RTL lint"
-	@echo "  make test PLATFORM=qemu   run tests on a platform ($(PLATFORMS))"
-	@echo "  make clean                remove build/"
+	@echo "  make venv                    create .venv and install requirements.txt"
+	@echo "  make check-env               verify pinned tool versions"
+	@echo "  make lint                    shell, Python and RTL lint"
+	@echo "  make test PLATFORM=qemu      run tests on a platform ($(PLATFORMS))"
+	@echo "  make test-negative           negative control: a planted failure must turn the run red"
+	@echo "  make test-runner             unit tests for the host runner"
+	@echo "  make clean                   remove build/"
 
 # ---- Python venv -------------------------------------------------------------
 # A stamp file, not .venv/bin/python, marks the install: that path is a
@@ -70,21 +94,35 @@ test:
 	 *) echo "unknown PLATFORM=$(PLATFORM); choose one of: $(PLATFORMS)"; exit 2;; esac
 	@$(MAKE) --no-print-directory test-$(PLATFORM)
 
-# Phase 0: toolchain smoke test plus its negative control.
-test-qemu: $(BUILD)/smoke/smoke_pass.elf $(BUILD)/smoke/smoke_fail.elf
-	@bash scripts/run-smoke.sh $^
+test-qemu: $(QEMU_ELF)
+	$(PY) $(RUNNER) --platform qemu --image $< --timeout 60 \
+	    --junit $(QEMU_DIR)/junit.xml --log $(QEMU_DIR)/console.log
+
+# The negative-control image must fail, and only because of the planted test.
+test-negative:
+	@$(MAKE) --no-print-directory NEGATIVE_CONTROL=1 $(BUILD)/qemu-negative/nikasha.elf
+	$(PY) $(RUNNER) --platform qemu --image $(BUILD)/qemu-negative/nikasha.elf --timeout 60 \
+	    --expect-fail negative_control --log $(BUILD)/qemu-negative/console.log
+
+test-runner:
+	$(PY) -m pytest -q pariksha/runner
 
 test-model test-rtl:
 	@echo "PLATFORM=$(PLATFORM) is not implemented yet (Phase 2)"; exit 1
 
-$(BUILD)/smoke:
-	mkdir -p $@
+$(QEMU_ELF): $(QEMU_OBJS) mula/link.ld
+	$(RV_CC) $(RV_LDFLAGS) -Wl,-Map=$(QEMU_DIR)/nikasha.map $(QEMU_OBJS) -lgcc -o $@
+	$(RV_OBJDUMP) -d -S $@ > $(QEMU_DIR)/nikasha.lst
 
-$(BUILD)/smoke/smoke_pass.elf: tests/smoke/smoke.S | $(BUILD)/smoke
-	$(RV_CC) $(RV_FLAGS) $(SMOKE_LDFLAGS) $< -o $@
+$(QEMU_DIR)/obj/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(RV_CC) $(RV_CFLAGS) $(if $(NEGATIVE_CONTROL),-DPARIKSHA_NEGATIVE_CONTROL) -MMD -MP -c $< -o $@
 
-$(BUILD)/smoke/smoke_fail.elf: tests/smoke/smoke.S | $(BUILD)/smoke
-	$(RV_CC) $(RV_FLAGS) $(SMOKE_LDFLAGS) -DSMOKE_FAIL $< -o $@
+$(QEMU_DIR)/obj/%.S.o: %.S
+	@mkdir -p $(dir $@)
+	$(RV_CC) $(RV_CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(QEMU_OBJS:.o=.d)
 
 clean:
 	rm -rf $(BUILD)
