@@ -141,6 +141,48 @@ TEST(timer_pending_held_off_by_mie_mtie, CAP_TIMER_IRQ)
     CHECK(taken);
 }
 
+static volatile uint32_t glitch_ticks;
+
+static void glitch_isr(void)
+{
+    glitch_ticks = glitch_ticks + 1;
+    clint_timer_disarm();
+}
+
+/* mtimecmp is 64-bit but written as two 32-bit halves, so between the
+ * writes it briefly holds a mix of old and new halves. If that mix is in
+ * the past, the timer fires early even though both the old and new values
+ * are in the future. These two updates are chosen so a naive write order
+ * exposes a past value; the guarded sequence in clint_set_mtimecmp must
+ * never let an interrupt through. (H = current high half of mtime.)
+ *   case 1: (H+1):0  ->  H:soon      high-first exposes H:0 (past)
+ *   case 2: H:soon   ->  (H+1):0x10  low-first exposes H:0x10 (past) */
+TEST(timer_mtimecmp_update_never_glitches, CAP_TIMER_IRQ)
+{
+    reset_state(1);
+    mula_set_timer_handler(glitch_isr);
+    glitch_ticks = 0;
+
+    uint64_t now = clint_mtime();
+    uint32_t hi = (uint32_t)(now >> 32);
+    uint64_t soon = now + clint_us_to_ticks(1000000);
+    if ((uint32_t)(soon >> 32) != hi)
+        SKIP("mtime within 1 s of a 32-bit wrap");
+    uint64_t next_hi = (uint64_t)(hi + 1u) << 32;
+
+    csr_set(mie, MIE_MTIE);
+    csr_set(mstatus, MSTATUS_MIE);
+    clint_set_mtimecmp(next_hi);
+    clint_set_mtimecmp(soon);
+    uint32_t case1 = glitch_ticks;
+    clint_set_mtimecmp(next_hi | 0x10u);
+    uint32_t case2 = glitch_ticks - case1;
+    all_off();
+
+    CHECK_EQ(case1, 0);
+    CHECK_EQ(case2, 0);
+}
+
 /* wfi wakes when an interrupt is pending AND enabled in mie, even with
  * mstatus.MIE clear; it then continues without taking the trap. This is
  * how an idle loop sleeps without racing the interrupt it waits for. */
