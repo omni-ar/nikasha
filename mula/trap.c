@@ -7,7 +7,7 @@
 #include "mula/csr.h"
 #include "mula/mula.h"
 #include "mula/trap.h"
-#include "mula/uart.h"
+#include "mula/board.h"
 
 volatile mula_trap_record_t mula_last_trap;
 volatile mula_trap_record_t mula_last_strap;
@@ -67,17 +67,17 @@ static void record(volatile mula_trap_record_t *r, const mula_trap_frame_t *f, u
 
 static void __attribute__((noreturn)) fatal(const char *what, const mula_trap_frame_t *f)
 {
-    /* Polled UART only: this must work with interrupts off and the heap,
+    /* Polled console only: this must work with interrupts off and the heap,
      * printf and everything else possibly broken. */
-    uart_puts("\r\nMULA FATAL ");
-    uart_puts(what);
-    uart_puts(" cause=");
+    mula_console_puts("\r\nMULA FATAL ");
+    mula_console_puts(what);
+    mula_console_puts(" cause=");
     mula_put_hex32(f->cause);
-    uart_puts(" epc=");
+    mula_console_puts(" epc=");
     mula_put_hex32(f->epc);
-    uart_puts(" tval=");
+    mula_console_puts(" tval=");
     mula_put_hex32(f->tval);
-    uart_puts("\r\n");
+    mula_console_puts("\r\n");
     mula_exit(3);
 }
 

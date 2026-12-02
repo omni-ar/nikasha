@@ -26,9 +26,16 @@ _start:
     la      sp, __stack_top
 
     /* Install the trap vector before anything can trap, so a fault during
-     * startup prints a diagnosis instead of jumping to address 0.
-     * mtvec low bits 00 = direct mode: every trap enters at this address. */
+     * startup prints a diagnosis instead of jumping to address 0. */
+#ifdef MULA_MTVEC_VECTORED
+    /* Ibex implements only vectored mode (low bits 01): a table of jumps,
+     * all to the same entry (mula/vectors_ibex.S). */
+    la      t0, mula_vectors
+    ori     t0, t0, 1
+#else
+    /* mtvec low bits 00 = direct mode: every trap enters at this address. */
     la      t0, mula_trap_entry
+#endif
     csrw    mtvec, t0
 
     /* Interrupts stay off until a test enables them deliberately. */
@@ -55,14 +62,17 @@ _start:
     addi    t1, t1, 4
     j       3b
 4:
+#ifndef MULA_NO_PMP
     /* PMP: with no PMP entries, S/U-mode may access nothing, and M-mode
      * code dropping to S-mode (the MMU tests) would fault on its first
      * fetch. One NAPOT entry with all address bits set covers the whole
-     * address space with read/write/execute. */
+     * address space with read/write/execute. (Skipped on Ibex, built
+     * without PMP: its PMP CSRs don't exist and writing them is illegal.) */
     li      t0, -1
     csrw    pmpaddr0, t0
     li      t0, (PMP_A_NAPOT | PMP_R | PMP_W | PMP_X)
     csrw    pmpcfg0, t0
+#endif
 
     call    main
     /* main's return value becomes QEMU's exit status. */
