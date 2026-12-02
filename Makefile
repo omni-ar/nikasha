@@ -65,7 +65,9 @@ MODEL_OBJS := $(patsubst %,$(MODEL_DIR)/obj/%.o,$(MODEL_SRCS))
 
 # rtl: the same C test objects, linked into a Verilator-built executable
 # whose Setu implementation (harness/verilator) drives the Vahini RTL.
-RTL_DIR    := $(BUILD)/rtl
+# RTL_MUTANT=NAME builds a separate executable with NIKASHA_MUT_NAME defined.
+RTL_DIR    := $(BUILD)/rtl$(if $(RTL_MUTANT),-mut-$(RTL_MUTANT))
+RTL_DEFS   := $(if $(RTL_MUTANT),-DNIKASHA_MUT_$(RTL_MUTANT))
 RTL_BIN    := $(RTL_DIR)/obj/nikasha_rtl
 RTL_CSRCS  := $(TESTS_DMA) $(PARIKSHA_SRCS)
 RTL_COBJS  := $(patsubst %,$(RTL_DIR)/c/%.o,$(RTL_CSRCS))
@@ -78,7 +80,7 @@ PY_SRCS  := $(shell find . -name '*.py' -not -path './.venv/*' -not -path './bui
 RTL_SRCS := $(wildcard vahini/rtl/*.v)
 
 .PHONY: help venv check-env lint test test-qemu test-model test-rtl test-negative \
-        test-runner mutants-mula pratibimba clean
+        test-runner mutants-mula pratibimba sakshi regress regress-ci mutants-rtl clean
 
 help:
 	@echo "Nikasha targets:"
@@ -89,6 +91,10 @@ help:
 	@echo "  make test-negative           negative control: a planted failure must turn the run red"
 	@echo "  make test-runner             unit tests for the host runner"
 	@echo "  make mutants-mula            planted bugs in Mula must each fail the qemu tests"
+	@echo "  make sakshi [SEED=n|SEEDS=a-b] constrained-random regression (cocotb, Icarus)"
+	@echo "  make regress                 200 seeds, coverage plan must close"
+	@echo "  make regress-ci              24 seeds (CI)"
+	@echo "  make mutants-rtl             the 7 planted RTL bugs must each be caught"
 	@echo "  make clean                   remove build/"
 
 # ---- Python venv -------------------------------------------------------------
@@ -141,6 +147,29 @@ test-runner:
 mutants-mula:
 	$(PY) scripts/run_mula_mutants.py
 
+# ---- Sakshi: constrained-random cocotb regression (Icarus) ---------------------
+SAKSHI_JOBS  ?= $(shell nproc)
+SEEDS        ?= 1-5
+MUTANT_SEEDS ?= 1-200
+
+# Any seed range, or one seed exactly: make sakshi SEED=17
+sakshi: $(PRAT_SO)
+	$(PY) sakshi/run_sakshi.py $(if $(SEED),--seed $(SEED),--seeds $(SEEDS)) --jobs $(SAKSHI_JOBS)
+
+# Full regression: 200 seeds, and every coverage-plan bin must be hit.
+regress: $(PRAT_SO)
+	$(PY) sakshi/run_sakshi.py --seeds 1-200 --jobs $(SAKSHI_JOBS) --require-coverage \
+	    --report $(BUILD)/sakshi/regress.md
+
+# Smaller seed set for CI on every push.
+regress-ci: $(PRAT_SO)
+	$(PY) sakshi/run_sakshi.py --seeds 1-24 --jobs $(SAKSHI_JOBS) --report $(BUILD)/sakshi/regress-ci.md
+
+# The 7 planted RTL bugs: each must be caught by Sakshi (and the table
+# also lists which directed rtl tests catch it).
+mutants-rtl: $(PRAT_SO)
+	$(PY) scripts/run_rtl_mutants.py --seeds $(MUTANT_SEEDS) --jobs $(SAKSHI_JOBS)
+
 test-model: $(MODEL_BIN)
 	$(PY) $(RUNNER) --platform model --image $< --timeout 120 \
 	    --junit $(MODEL_DIR)/junit.xml --log $(MODEL_DIR)/console.log
@@ -176,7 +205,7 @@ $(RTL_DIR)/c/%.c.o: %.c
 # references a test by name, so an archive member would be dropped and its
 # TEST() registration with it.
 $(RTL_BIN): $(RTL_SRCS) $(HARNESS) $(HARNESS_H) $(RTL_COBJS) setu/include/setu.h
-	verilator --cc --exe --build -j 0 --top-module vahini --trace \
+	verilator --cc --exe --build -j 0 --top-module vahini --trace $(RTL_DEFS) \
 	    -Mdir $(RTL_DIR)/obj -o nikasha_rtl \
 	    -CFLAGS "-std=c++17 -O2 -I$(CURDIR)/setu/include" \
 	    -LDFLAGS "$(abspath $(RTL_COBJS))" \
