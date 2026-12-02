@@ -3,3 +3,5 @@
 cocotb==2.1.0
 cocotb-coverage==2.0
 pytest==9.2.0
+# Phase 4: resolves the lowRISC Ibex file list (the version Ibex pins).
+fusesoc==2.4.3
